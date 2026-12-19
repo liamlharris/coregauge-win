@@ -1,0 +1,1204 @@
+import { Button, LineEdit, HorizontalBox, VerticalBox, ScrollView, Switch } from "std-widgets.slint";
+
+export struct ProcessRow {
+    name: string,
+    pid: int,
+    cpu: string,
+    mem: string,
+    gpu: string,
+    can-kill: bool,
+    badge-letter: string,
+    badge-color: color,
+}
+
+component UsageRing inherits Rectangle {
+    in property <string> value-text: "—";
+    in property <string> unit-text: "";
+    in property <string> arc-path: "";
+    in property <color> accent: #22D3EE;
+    in property <color> track-color: #38455C;
+    in property <color> text-color: #F2F5FA;
+    in property <color> sub-color: #949FB8;
+    width: 118px;
+    height: 118px;
+
+    // Background track circle
+    Rectangle {
+        x: 5.5px;
+        y: 5.5px;
+        width: 107px;
+        height: 107px;
+        border-radius: 53.5px;
+        border-width: 11px;
+        border-color: root.track-color;
+    }
+
+    // Active gauge arc (computed as SVG path in Rust)
+    if root.arc-path != "" : Path {
+        width: 118px;
+        height: 118px;
+        viewbox-width: 118;
+        viewbox-height: 118;
+        commands: root.arc-path;
+        stroke: root.accent;
+        stroke-width: 11px;
+        stroke-line-cap: round;
+        fill: transparent;
+    }
+
+    VerticalBox {
+        width: 100%;
+        height: 100%;
+        alignment: center;
+        spacing: 0px;
+        Text {
+            text: root.value-text;
+            color: root.text-color;
+            font-size: 22px;
+            font-weight: 800;
+            horizontal-alignment: center;
+        }
+        if root.unit-text != "" : Text {
+            text: root.unit-text;
+            color: root.sub-color;
+            font-size: 10px;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component Sparkline inherits Rectangle {
+    in property <string> spark-path: "";
+    in property <color> accent: #22D3EE;
+    height: 34px;
+    horizontal-stretch: 1;
+    clip: true;
+
+    if root.spark-path != "" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 200;
+        viewbox-height: 34;
+        commands: root.spark-path;
+        stroke: root.accent;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+}
+
+component MiniBar inherits Rectangle {
+    in property <float> fraction: 0.0;
+    in property <color> accent: #34D399;
+    in property <color> track-color: #38455C;
+    height: 6px;
+    horizontal-stretch: 1;
+    border-radius: 3px;
+    background: root.track-color;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width * max(0.0, min(1.0, root.fraction));
+        height: 100%;
+        border-radius: 3px;
+        background: root.accent;
+    }
+}
+
+component TempPill inherits Rectangle {
+    in property <string> text: "";
+    in property <color> pill-color: #34D399;
+    visible: root.text != "";
+    height: 22px;
+    border-radius: 11px;
+    background: root.pill-color.with-alpha(0.14);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.pill-color;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component GaugeCard inherits Rectangle {
+    in property <string> title;
+    in property <string> value-text: "—";
+    in property <string> subtitle: "";
+    in property <string> arc-path: "";
+    in property <string> spark-path: "";
+    in property <string> temp-text: "";
+    in property <color> temp-color: #34D399;
+    in property <color> accent: #22D3EE;
+    in property <color> card-bg: #0E1015;
+    in property <color> card-border: #202530;
+    in property <color> track-color: #38455C;
+    in property <color> text-color: #F2F5FA;
+    in property <color> sub-color: #949FB8;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 0px;
+    background: root.card-bg;
+    border-radius: 20px;
+    border-width: 1px;
+    border-color: root.card-border;
+    clip: true;
+
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: stretch;
+            Text {
+                text: root.title;
+                color: root.text-color;
+                font-size: 13px;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            TempPill {
+                text: root.temp-text;
+                pill-color: root.temp-color;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            UsageRing {
+                value-text: root.value-text;
+                arc-path: root.arc-path;
+                accent: root.accent;
+                track-color: root.track-color;
+                text-color: root.text-color;
+                sub-color: root.sub-color;
+            }
+        }
+
+        Sparkline {
+            spark-path: root.spark-path;
+            accent: root.accent;
+        }
+
+        Text {
+            text: root.subtitle;
+            color: root.sub-color;
+            font-size: 11px;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+}
+
+component BarCard inherits Rectangle {
+    in property <string> title;
+    in property <string> value-text: "—";
+    in property <string> subtitle: "";
+    in property <float> fraction: 0.0;
+    in property <color> accent: #34D399;
+    in property <color> card-bg: #0E1015;
+    in property <color> card-border: #202530;
+    in property <color> track-color: #38455C;
+    in property <color> text-color: #F2F5FA;
+    in property <color> sub-color: #949FB8;
+
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 0px;
+    background: root.card-bg;
+    border-radius: 20px;
+    border-width: 1px;
+    border-color: root.card-border;
+    clip: true;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text { text: root.title; color: root.text-color; font-size: 12px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
+            Text { text: root.value-text; color: root.accent; font-size: 15px; font-weight: 800; vertical-alignment: center; }
+        }
+
+        MiniBar {
+            fraction: root.fraction;
+            accent: root.accent;
+            track-color: root.track-color;
+        }
+
+        Text {
+            text: root.subtitle;
+            color: root.sub-color;
+            font-size: 11px;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "CoreGauge";
+    icon: @image-url("tray-icon.png");
+    preferred-width: 560px;
+    preferred-height: 820px;
+    min-width: 340px;
+    min-height: 480px;
+    property <bool> compact: root.width < 480px;
+    property <length> side-pad: max(16px, (root.width - 920px) / 2);
+    /// True = light interface palette (set from Rust; persisted in config).
+    in property <bool> light-theme: false;
+    background: root.pal-bg;
+
+    // --- theme palette (exact theme.json tokens; dark is default) ---
+    property <color> pal-bg: root.light-theme ? #F1F4F9 : #000000;
+    property <color> pal-card: root.light-theme ? #FFFFFF : #0E1015;
+    property <color> pal-card-border: root.light-theme ? #E2E7EF : #202530;
+    property <color> pal-track: root.light-theme ? #E7EBF2 : #38455C;
+    property <color> pal-scrim: root.light-theme ? #11151D88 : #000000CC;
+    property <color> pal-text: root.light-theme ? #11151D : #F2F5FA;
+    property <color> pal-text-2: root.light-theme ? #525C70 : #949FB8;
+    property <color> pal-cpu: root.light-theme ? #0891B2 : #22D3EE;
+    property <color> pal-cpu2: root.light-theme ? #2563EB : #3B82F6;
+    property <color> pal-gpu: root.light-theme ? #7C3AED : #A78BFA;
+    property <color> pal-mem: root.light-theme ? #059669 : #34D399;
+    property <color> pal-disk: root.light-theme ? #D97706 : #FBBF24;
+    property <color> pal-net: root.light-theme ? #DB2777 : #F472B6;
+    property <color> pal-danger: root.light-theme ? #B91C1C : #F87171;
+    property <color> pal-warn: root.light-theme ? #92400E : #FBBF24;
+    property <color> pal-success: root.light-theme ? #047857 : #34D399;
+    property <color> pal-hot: root.light-theme ? #C2410C : #F78C29;
+
+    // --- navigation ---
+    in-out property <int> active-tab: 0; // 0=Dashboard, 1=Processes, 2=Power
+    in-out property <string> process-sort: "cpu";
+
+    // --- state fed from Rust ---
+    in property <string> conn-state: "connecting…";
+    in property <bool> connected: false;
+    in property <color> conn-color: root.connected ? root.pal-success : root.pal-danger;
+    in property <string> pc-name: "";
+    in property <string> agent-url: "";
+
+    in property <string> cpu-value: "—";
+    in property <string> cpu-sub: "";
+    in property <string> cpu-arc: "";
+    in property <string> cpu-spark: "";
+    in property <string> cpu-temp: "";
+    in property <color> cpu-temp-color: root.pal-success;
+
+    in property <string> gpu-value: "—";
+    in property <string> gpu-sub: "";
+    in property <string> gpu-arc: "";
+    in property <string> gpu-spark: "";
+    in property <string> gpu-temp: "";
+    in property <color> gpu-temp-color: root.pal-success;
+
+    in property <string> mem-value: "—";
+    in property <string> mem-sub: "";
+    in property <float> mem-fraction: 0.0;
+
+    in property <string> disk-value: "—";
+    in property <string> disk-sub: "";
+    in property <float> disk-fraction: 0.0;
+
+    in property <string> net-value: "—";
+    in property <string> net-spark: "";
+    in property <string> uptime-value: "—";
+    in property <string> uptime-sub: "";
+
+    in property <[ProcessRow]> processes: [];
+    in property <[ProcessRow]> top-processes: [];
+    in property <bool> show-setup: false;
+    in property <string> action-msg: "";
+    in property <bool> power-enabled: true;
+
+    // --- kill confirmation state ---
+    in property <bool> show-kill-confirm: false;
+    in property <string> kill-name: "";
+    in property <int> kill-pid: 0;
+
+    // --- power overlay state ---
+    in property <bool> show-power: false;
+    in-out property <string> pending-power-action: "";
+
+    // --- setup form ---
+    in-out property <string> cfg-host: "127.0.0.1";
+    in-out property <string> cfg-port: "8770";
+    in-out property <string> cfg-token: "";
+    in-out property <string> cfg-interval: "3000";
+    in property <string> setup-msg: "";
+    in-out property <bool> cfg-start-with-windows: false;
+    in-out property <bool> cfg-light-theme: false;
+    in property <bool> token-set: false;
+    in-out property <bool> cfg-remote: false;
+    in property <string> phone-host: "";
+    in property <string> phone-port: "";
+    in property <image> pair-qr;
+    in property <string> pair-code: "";
+    in property <string> pair-uri: "";
+    in-out property <string> pair-input: "";
+    in property <string> pair-match-code: "";
+    in property <string> update-badge: "";
+    in property <string> update-status: "";
+    in property <string> app-version: "v1.0.0";
+
+    callback save-setup();
+    callback test-connection();
+    callback toggle-setup(bool);
+    callback quit-app();
+    callback open-update();
+    callback check-updates();
+    callback sort-changed(string);
+    callback kill-requested(pid: int, name: string);
+    callback confirm-kill();
+    callback cancel-kill();
+    callback open-power();
+    callback close-power();
+    callback power-action-requested(action: string);
+    callback confirm-power();
+    callback back-power();
+    callback copy-pair-link();
+    callback apply-pair-link();
+
+    // ================= main layout =================
+    VerticalLayout {
+        padding-left: root.side-pad;
+        padding-right: root.side-pad;
+        padding-top: 16px;
+        padding-bottom: 16px;
+        spacing: 12px;
+
+        // --- header ---
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Text {
+                        text: "CoreGauge";
+                        font-size: 22px;
+                        font-weight: 800;
+                        color: root.pal-text;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 22px;
+                            border-radius: 11px;
+                            background: root.conn-color.with-alpha(0.14);
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                alignment: center;
+                                Text {
+                                    text: "● " + root.conn-state;
+                                    color: root.conn-color;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: (root.pc-name != "" ? root.pc-name + " · " : "") + root.agent-url;
+                    font-size: 11px;
+                    color: root.pal-text-2;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 6px;
+                    if root.update-badge != "" : Button { text: root.update-badge; height: 30px; clicked => { root.open-update(); } }
+                    Button { text: "Setup"; height: 30px; clicked => { root.toggle-setup(true); } }
+                    Button { text: "Quit"; height: 30px; clicked => { root.quit-app(); } }
+                }
+            }
+        }
+
+        // --- segmented navigation tabs ---
+        Rectangle {
+            height: 36px;
+            border-radius: 18px;
+            background: root.pal-card;
+            border-width: 1px;
+            border-color: root.pal-card-border;
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 4px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 14px;
+                    background: root.active-tab == 0 ? root.pal-track : transparent;
+                    TouchArea { clicked => { root.active-tab = 0; } }
+                    Text {
+                        text: "Dashboard";
+                        color: root.active-tab == 0 ? root.pal-text : root.pal-text-2;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 14px;
+                    background: root.active-tab == 1 ? root.pal-track : transparent;
+                    TouchArea { clicked => { root.active-tab = 1; } }
+                    Text {
+                        text: "Processes";
+                        color: root.active-tab == 1 ? root.pal-text : root.pal-text-2;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.power-enabled : Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 14px;
+                    background: root.active-tab == 2 ? root.pal-track : transparent;
+                    TouchArea { clicked => { root.active-tab = 2; } }
+                    Text {
+                        text: "Power";
+                        color: root.active-tab == 2 ? root.pal-text : root.pal-text-2;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // --- action toast ---
+        if root.action-msg != "" : Rectangle {
+            height: 30px;
+            border-radius: 15px;
+            background: root.pal-card;
+            border-width: 1px;
+            border-color: root.pal-card-border;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: center;
+                Text { text: root.action-msg; color: root.pal-warn; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+            }
+        }
+
+        // ================= TAB 0: DASHBOARD =================
+        if root.active-tab == 0 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 12px;
+                padding-bottom: 8px;
+
+                // Row 1: CPU & GPU gauge cards (1-col when narrow, 2-col otherwise)
+                if root.compact : VerticalLayout {
+                    spacing: 12px;
+                    GaugeCard {
+                        title: "CPU";
+                        value-text: root.cpu-value;
+                        subtitle: root.cpu-sub;
+                        arc-path: root.cpu-arc;
+                        spark-path: root.cpu-spark;
+                        temp-text: root.cpu-temp;
+                        temp-color: root.cpu-temp-color;
+                        accent: root.pal-cpu;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                        clicked => { root.process-sort = "cpu"; root.sort-changed("cpu"); root.active-tab = 1; }
+                    }
+                    GaugeCard {
+                        title: "GPU";
+                        value-text: root.gpu-value;
+                        subtitle: root.gpu-sub;
+                        arc-path: root.gpu-arc;
+                        spark-path: root.gpu-spark;
+                        temp-text: root.gpu-temp;
+                        temp-color: root.gpu-temp-color;
+                        accent: root.pal-gpu;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                        clicked => { root.process-sort = "gpu"; root.sort-changed("gpu"); root.active-tab = 1; }
+                    }
+                }
+                if !root.compact : HorizontalLayout {
+                    spacing: 12px;
+                    GaugeCard {
+                        title: "CPU";
+                        value-text: root.cpu-value;
+                        subtitle: root.cpu-sub;
+                        arc-path: root.cpu-arc;
+                        spark-path: root.cpu-spark;
+                        temp-text: root.cpu-temp;
+                        temp-color: root.cpu-temp-color;
+                        accent: root.pal-cpu;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                        clicked => { root.process-sort = "cpu"; root.sort-changed("cpu"); root.active-tab = 1; }
+                    }
+                    GaugeCard {
+                        title: "GPU";
+                        value-text: root.gpu-value;
+                        subtitle: root.gpu-sub;
+                        arc-path: root.gpu-arc;
+                        spark-path: root.gpu-spark;
+                        temp-text: root.gpu-temp;
+                        temp-color: root.gpu-temp-color;
+                        accent: root.pal-gpu;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                        clicked => { root.process-sort = "gpu"; root.sort-changed("gpu"); root.active-tab = 1; }
+                    }
+                }
+
+                // Row 2: Memory & Disk bar cards
+                if root.compact : VerticalLayout {
+                    spacing: 12px;
+                    BarCard {
+                        title: "Memory";
+                        value-text: root.mem-value;
+                        subtitle: root.mem-sub;
+                        fraction: root.mem-fraction;
+                        accent: root.pal-mem;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                    }
+                    BarCard {
+                        title: "Disk";
+                        value-text: root.disk-value;
+                        subtitle: root.disk-sub;
+                        fraction: root.disk-fraction;
+                        accent: root.pal-disk;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                    }
+                }
+                if !root.compact : HorizontalLayout {
+                    spacing: 12px;
+                    BarCard {
+                        title: "Memory";
+                        value-text: root.mem-value;
+                        subtitle: root.mem-sub;
+                        fraction: root.mem-fraction;
+                        accent: root.pal-mem;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                    }
+                    BarCard {
+                        title: "Disk";
+                        value-text: root.disk-value;
+                        subtitle: root.disk-sub;
+                        fraction: root.disk-fraction;
+                        accent: root.pal-disk;
+                        card-bg: root.pal-card;
+                        card-border: root.pal-card-border;
+                        track-color: root.pal-track;
+                        text-color: root.pal-text;
+                        sub-color: root.pal-text-2;
+                    }
+                }
+
+                // Row 3: Network & Uptime cards
+                if root.compact : VerticalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        background: root.pal-card;
+                        border-radius: 20px;
+                        border-width: 1px;
+                        border-color: root.pal-card-border;
+                        clip: true;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 6px;
+                            Text { text: "Network"; color: root.pal-text; font-size: 12px; font-weight: 700; }
+                            Text { text: root.net-value; color: root.pal-net; font-size: 14px; font-weight: 800; overflow: elide; }
+                            Sparkline { spark-path: root.net-spark; accent: root.pal-net; }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        background: root.pal-card;
+                        border-radius: 20px;
+                        border-width: 1px;
+                        border-color: root.pal-card-border;
+                        clip: true;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 6px;
+                            Text { text: "Uptime"; color: root.pal-text; font-size: 12px; font-weight: 700; }
+                            Text { text: root.uptime-value; color: root.pal-cpu2; font-size: 18px; font-weight: 800; }
+                            Text { text: root.uptime-sub; color: root.pal-text-2; font-size: 11px; overflow: elide; }
+                        }
+                    }
+                }
+                if !root.compact : HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        background: root.pal-card;
+                        border-radius: 20px;
+                        border-width: 1px;
+                        border-color: root.pal-card-border;
+                        clip: true;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 6px;
+                            Text { text: "Network"; color: root.pal-text; font-size: 12px; font-weight: 700; }
+                            Text { text: root.net-value; color: root.pal-net; font-size: 14px; font-weight: 800; overflow: elide; }
+                            Sparkline { spark-path: root.net-spark; accent: root.pal-net; }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 0px;
+                        background: root.pal-card;
+                        border-radius: 20px;
+                        border-width: 1px;
+                        border-color: root.pal-card-border;
+                        clip: true;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 6px;
+                            Text { text: "Uptime"; color: root.pal-text; font-size: 12px; font-weight: 700; }
+                            Text { text: root.uptime-value; color: root.pal-cpu2; font-size: 18px; font-weight: 800; }
+                            Text { text: root.uptime-sub; color: root.pal-text-2; font-size: 11px; overflow: elide; }
+                        }
+                    }
+                }
+
+                // Row 4: Top Processes preview
+                Rectangle {
+                    background: root.pal-card;
+                    border-radius: 20px;
+                    border-width: 1px;
+                    border-color: root.pal-card-border;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            Text { text: "Top Processes"; color: root.pal-text; font-size: 12px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
+                            Rectangle {
+                                width: 64px;
+                                height: 22px;
+                                TouchArea { clicked => { root.active-tab = 1; } }
+                                Text { text: "View all →"; color: root.pal-cpu; font-size: 11px; font-weight: 700; horizontal-alignment: end; vertical-alignment: center; }
+                            }
+                        }
+                        for row in root.top-processes : HorizontalLayout {
+                            spacing: 8px;
+                            height: 26px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 22px;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: row.badge-color.with-alpha(0.18);
+                                    Text { text: row.badge-letter; color: row.badge-color; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                            Text { text: row.name; color: root.pal-text; font-size: 12px; horizontal-stretch: 3; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                            Text { text: row.cpu; color: root.pal-cpu; font-size: 12px; font-weight: 700; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
+                            Text { text: row.mem; color: root.pal-text-2; font-size: 11px; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ================= TAB 1: PROCESSES =================
+        if root.active-tab == 1 : VerticalBox {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            HorizontalBox {
+                spacing: 6px;
+                Text { text: "Sort by:"; color: root.pal-text-2; font-size: 12px; vertical-alignment: center; }
+                for s in ["cpu", "memory", "gpu"] : Rectangle {
+                    width: 68px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: root.process-sort == s ? root.pal-track : root.pal-card;
+                    border-width: 1px;
+                    border-color: root.pal-card-border;
+                    TouchArea {
+                        clicked => {
+                            root.process-sort = s;
+                            root.sort-changed(s);
+                        }
+                    }
+                    Text {
+                        text: s == "cpu" ? "CPU" : (s == "memory" ? "Memory" : "GPU");
+                        color: root.process-sort == s ? root.pal-text : root.pal-text-2;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalBox {
+                    spacing: 8px;
+                    for row in root.processes : Rectangle {
+                        background: root.pal-card;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: root.pal-card-border;
+                        HorizontalBox {
+                            padding: 10px;
+                            spacing: 10px;
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: row.badge-color.with-alpha(0.18);
+                                Text { text: row.badge-letter; color: row.badge-color; font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            VerticalBox {
+                                horizontal-stretch: 3;
+                                spacing: 1px;
+                                HorizontalBox {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    Text { text: row.name; color: root.pal-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                    if !row.can-kill : Rectangle {
+                                        width: 30px;
+                                        height: 16px;
+                                        border-radius: 8px;
+                                        background: root.pal-track;
+                                        Text { text: "SYS"; color: root.pal-text-2; font-size: 9px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+                                Text { text: "PID " + row.pid; color: root.pal-text-2; font-size: 10px; }
+                            }
+                            Text { text: row.cpu; color: root.pal-cpu; font-size: 12px; font-weight: 700; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
+                            Text { text: row.mem; color: root.pal-mem; font-size: 12px; font-weight: 700; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
+                            if row.gpu != "" : Text { text: row.gpu; color: root.pal-gpu; font-size: 12px; font-weight: 700; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
+                            if row.can-kill : Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: root.pal-danger.with-alpha(0.16);
+                                TouchArea { clicked => { root.kill-requested(row.pid, row.name); } }
+                                Text { text: "×"; color: root.pal-danger; font-size: 15px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ================= TAB 2: POWER =================
+        if root.active-tab == 2 && root.power-enabled : VerticalBox {
+            vertical-stretch: 1;
+            alignment: center;
+            Rectangle {
+                background: root.pal-card;
+                border-radius: 20px;
+                border-width: 1px;
+                border-color: root.pal-card-border;
+                VerticalBox {
+                    padding: 20px;
+                    spacing: 14px;
+                    Text { text: root.pc-name != "" ? root.pc-name : "PC Power"; font-size: 18px; font-weight: 800; color: root.pal-text; }
+                    Text { text: "Shut down and restart schedule the OS power command with a short delay. Cancel pending aborts any scheduled action."; color: root.pal-text-2; font-size: 12px; wrap: word-wrap; }
+                    HorizontalBox {
+                        spacing: 12px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 52px;
+                            border-radius: 20px;
+                            background: @linear-gradient(135deg, #FA8C29 0%, #F5660F 100%);
+                            TouchArea { clicked => { root.power-action-requested("restart"); root.open-power(); } }
+                            Text { text: "Restart"; color: #FFFFFF; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 52px;
+                            border-radius: 20px;
+                            background: @linear-gradient(135deg, #F05252 0%, #D92626 100%);
+                            TouchArea { clicked => { root.power-action-requested("shutdown"); root.open-power(); } }
+                            Text { text: "Shut Down"; color: #FFFFFF; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                    Button { text: "Cancel pending power action"; clicked => { root.power-action-requested("cancel"); } }
+                }
+            }
+        }
+    }
+
+    // ================= setup overlay =================
+    if root.show-setup : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.pal-scrim;
+        VerticalBox {
+            width: 100%;
+            height: 100%;
+            padding: 24px;
+            HorizontalBox {
+                width: 100%;
+                height: 100%;
+                alignment: center;
+                Rectangle {
+                    width: min(440px, root.width - 32px);
+                    height: 100%;
+                    background: root.pal-card;
+                    border-radius: 20px;
+                    border-width: 1px;
+                    border-color: root.pal-card-border;
+                    VerticalBox {
+                        width: 100%;
+                        height: 100%;
+                        spacing: 0px;
+                        ScrollView {
+                            width: 100%;
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                padding: 22px;
+                                spacing: 12px;
+                                Text { text: "Connection"; font-size: 18px; font-weight: 700; color: root.pal-text; }
+                                Text { text: "CoreGauge watches this PC's own agent by default — found automatically when CoreGauge sits next to it. Watching another PC is opt-in."; color: root.pal-text-2; font-size: 11px; wrap: word-wrap; }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text { text: "Monitor another PC"; color: root.pal-text-2; font-size: 12px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Switch { checked <=> root.cfg-remote; }
+                                }
+                                if root.cfg-remote : VerticalBox {
+                                    spacing: 12px;
+                                    Text { text: "Paste a coregauge://pair link from the other PC, or fill in the fields manually below."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.pair-input;
+                                            placeholder-text: "coregauge://pair?v=1&...";
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button { text: "Apply"; clicked => { root.apply-pair-link(); } }
+                                    }
+                                    if root.pair-match-code != "" : Rectangle {
+                                        background: root.pal-success.with-alpha(0.14);
+                                        border-radius: 10px;
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            spacing: 8px;
+                                            alignment: center;
+                                            Text { text: "Match code:"; color: root.pal-text-2; font-size: 11px; vertical-alignment: center; }
+                                            Text { text: root.pair-match-code; color: root.pal-success; font-size: 16px; font-weight: 800; vertical-alignment: center; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "Host"; color: root.pal-text-2; font-size: 12px; width: 64px; }
+                                        LineEdit { text <=> root.cfg-host; }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "Port"; color: root.pal-text-2; font-size: 12px; width: 64px; }
+                                        LineEdit { text <=> root.cfg-port; }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "Token"; color: root.pal-text-2; font-size: 12px; width: 64px; }
+                                        LineEdit {
+                                            text <=> root.cfg-token;
+                                            placeholder-text: root.token-set ? "(hidden - type to replace)" : "(none set)";
+                                        }
+                                    }
+                                }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text { text: "Poll ms"; color: root.pal-text-2; font-size: 12px; width: 64px; }
+                                    LineEdit { text <=> root.cfg-interval; }
+                                }
+                                Rectangle {
+                                    background: root.pal-track.with-alpha(0.35);
+                                    border-radius: 14px;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Text { text: "Pair a device"; font-size: 13px; font-weight: 700; color: root.pal-text; }
+                                        Text { text: "Scan this QR code in CoreGauge on your phone or Mac (or copy the link for another PC) and confirm both screens show the same 4 digits."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                        if root.pair-code != "" : HorizontalLayout {
+                                            spacing: 12px;
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 144px;
+                                                height: 144px;
+                                                border-radius: 10px;
+                                                background: #FFFFFF;
+                                                Image {
+                                                    width: 136px;
+                                                    height: 136px;
+                                                    x: 4px;
+                                                    y: 4px;
+                                                    source: root.pair-qr;
+                                                    image-fit: contain;
+                                                    image-rendering: pixelated;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 6px;
+                                                Text { text: "MATCH CODE"; color: root.pal-text-2; font-size: 10px; font-weight: 700; horizontal-alignment: center; }
+                                                Text { text: root.pair-code; color: root.pal-cpu; font-size: 26px; font-weight: 800; horizontal-alignment: center; }
+                                                Button { text: "Copy link"; height: 28px; clicked => { root.copy-pair-link(); } }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: root.phone-host + ":" + root.phone-port; color: root.pal-text-2; font-size: 11px; horizontal-alignment: center; }
+                                        }
+                                    }
+                                }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text { text: "Light theme"; color: root.pal-text-2; font-size: 12px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Switch { checked <=> root.cfg-light-theme; }
+                                }
+                                Text { text: "Switches the whole interface palette when you save — dark is the default."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text { text: "Start with Windows"; color: root.pal-text-2; font-size: 12px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Switch { checked <=> root.cfg-start-with-windows; }
+                                }
+                                Text { text: "Launch CoreGauge automatically when you sign in (per-user, no admin needed)."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                HorizontalBox {
+                                    spacing: 8px;
+                                    Text { text: "CoreGauge " + root.app-version; color: root.pal-text-2; font-size: 12px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Button { text: "Check for updates"; clicked => { root.check-updates(); } }
+                                }
+                                if root.update-status != "" : Text { text: root.update-status; color: root.pal-text-2; font-size: 11px; wrap: word-wrap; }
+                                Text { text: root.setup-msg; color: root.pal-text-2; font-size: 11px; wrap: word-wrap; }
+                            }
+                        }
+                        HorizontalBox {
+                            spacing: 8px;
+                            padding: 16px;
+                            Button { text: "Test connection"; clicked => { root.test-connection(); } }
+                            Button { text: "Save"; clicked => { root.save-setup(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            Button { text: "Close"; clicked => { root.toggle-setup(false); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ================= kill confirmation =================
+    if root.show-kill-confirm : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.pal-scrim;
+        VerticalBox {
+            width: 100%;
+            height: 100%;
+            alignment: center;
+            HorizontalBox {
+                width: 100%;
+                alignment: center;
+                Rectangle {
+                    width: min(430px, root.width - 32px);
+                    background: root.pal-card;
+                    border-radius: 20px;
+                    border-width: 1px;
+                    border-color: root.pal-card-border;
+                    VerticalBox {
+                        padding: 22px;
+                        spacing: 12px;
+                        Text { text: "Kill process?"; font-size: 18px; font-weight: 700; color: root.pal-text; }
+                        Text { text: root.kill-name + " (PID " + root.kill-pid + ") will be forcefully terminated. This cannot be undone."; color: root.pal-text-2; font-size: 12px; wrap: word-wrap; }
+                        HorizontalBox {
+                            spacing: 8px;
+                            Rectangle { horizontal-stretch: 1; }
+                            Button { text: "Cancel"; clicked => { root.cancel-kill(); } }
+                            kill-focus := FocusScope {
+                                width: 70px;
+                                height: 30px;
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return || event.text == Key.Space) {
+                                        root.confirm-kill();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                Rectangle {
+                                    width: 100%;
+                                    height: 100%;
+                                    background: #b91c1c;
+                                    border-radius: 8px;
+                                    border-width: kill-focus.has-focus ? 2px : 0px;
+                                    border-color: #ffffff;
+                                    VerticalBox {
+                                        width: 100%;
+                                        height: 100%;
+                                        alignment: center;
+                                        Text { text: "Kill"; color: #fee2e2; font-size: 13px; horizontal-alignment: center; }
+                                    }
+                                    TouchArea { clicked => { root.confirm-kill(); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ================= power confirmation overlay =================
+    if root.show-power : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.pal-scrim;
+        VerticalBox {
+            width: 100%;
+            height: 100%;
+            alignment: center;
+            HorizontalBox {
+                width: 100%;
+                alignment: center;
+                Rectangle {
+                    width: min(440px, root.width - 32px);
+                    background: root.pal-card;
+                    border-radius: 20px;
+                    border-width: 1px;
+                    border-color: root.pal-card-border;
+                    VerticalBox {
+                        padding: 22px;
+                        spacing: 12px;
+                        if root.pending-power-action == "" : Text { text: "PC power"; font-size: 18px; font-weight: 700; color: root.pal-text; }
+                        if root.pending-power-action == "" : Text { text: "Shut down and restart schedule the OS power command with a short delay. Cancel pending aborts any scheduled action — harmless when nothing is pending."; color: root.pal-text-2; font-size: 11px; wrap: word-wrap; }
+                        if root.pending-power-action == "" : HorizontalBox {
+                            spacing: 8px;
+                            Button { text: "Shut down"; clicked => { root.power-action-requested("shutdown"); } }
+                            Button { text: "Restart"; clicked => { root.power-action-requested("restart"); } }
+                        }
+                        if root.pending-power-action == "" : HorizontalBox {
+                            spacing: 8px;
+                            Button { text: "Cancel pending"; clicked => { root.power-action-requested("cancel"); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            Button { text: "Close"; clicked => { root.close-power(); } }
+                        }
+                        if root.pending-power-action != "" : Text { text: (root.pending-power-action == "shutdown" ? "Shut down " : "Restart ") + root.pc-name + "?"; font-size: 18px; font-weight: 700; color: root.pal-text; }
+                        if root.pending-power-action != "" : Text { text: "Unsaved work is lost. The command runs after a short delay — to abort afterwards, reopen Power and use Cancel pending."; color: root.pal-text-2; font-size: 12px; wrap: word-wrap; }
+                        if root.pending-power-action != "" : HorizontalBox {
+                            spacing: 8px;
+                            Button { text: "Back"; clicked => { root.back-power(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            pwr-focus := FocusScope {
+                                width: 90px;
+                                height: 30px;
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return || event.text == Key.Space) {
+                                        root.confirm-power();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                Rectangle {
+                                    width: 100%;
+                                    height: 100%;
+                                    background: #b91c1c;
+                                    border-radius: 8px;
+                                    border-width: pwr-focus.has-focus ? 2px : 0px;
+                                    border-color: #ffffff;
+                                    VerticalBox {
+                                        width: 100%;
+                                        height: 100%;
+                                        alignment: center;
+                                        Text { text: root.pending-power-action == "shutdown" ? "Shut down" : "Restart"; color: #fee2e2; font-size: 13px; horizontal-alignment: center; }
+                                    }
+                                    TouchArea { clicked => { root.confirm-power(); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- system tray (Windows notification area) ----
+export component TrayIcon inherits SystemTrayIcon {
+    icon: @image-url("tray-icon.png");
+    tooltip: "CoreGauge — PC monitor";
+    title: "CoreGauge";
+    clicked => { root.tray-activated(); }
+    callback tray-activated();
+    callback show-window();
+    callback quit-app();
+    Menu {
+        MenuItem { title: "Show CoreGauge"; activated => { root.show-window(); } }
+        MenuSeparator {}
+        MenuItem { title: "Quit"; activated => { root.quit-app(); } }
+    }
+}

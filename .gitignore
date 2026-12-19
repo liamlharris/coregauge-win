@@ -1,0 +1,40 @@
+# Build outputs
+/target/
+bin/
+obj/
+dist/
+build/
+
+# IDE & editor user files
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Secrets, certs & signing material
+.env
+.env.*
+*.token
+*.pfx
+*.p12
+*.snk
+*.cer
+*.key
+config.json
+coregauge.json
+pulsewin.json
+agent_id.json
+
+# Logs & temp artifacts
+*.log
+*.log.*
+*.bak-*
+soak_result*.txt
+
+# OS metadata
+.DS_Store
+Thumbs.db

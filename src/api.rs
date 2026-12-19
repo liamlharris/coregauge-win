@@ -1,0 +1,180 @@
+//! Tiny HTTP client for the Pulse agent protocol (see pulse-agent/PROTOCOL.md).
+//! ureq 3.x, synchronous — always called from the poller thread, never the UI thread.
+
+use serde::Deserialize;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub pc_name: Option<String>,
+    pub os_version: Option<String>,
+    pub uptime: Option<f64>,
+    pub cpu: Option<Cpu>,
+    pub gpu: Option<Gpu>,
+    pub memory: Option<Memory>,
+    pub disk: Option<Disk>,
+    pub network: Option<Network>,
+    #[serde(default)]
+    pub processes: Vec<Process>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cpu {
+    pub usage: Option<f64>,
+    pub temperature: Option<f64>,
+    pub clock_speed: Option<f64>,
+    pub cores: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gpu {
+    pub usage: Option<f64>,
+    pub temperature: Option<f64>,
+    #[serde(rename = "memoryUsedGB")]
+    pub memory_used_gb: Option<f64>,
+    #[serde(rename = "memoryTotalGB")]
+    pub memory_total_gb: Option<f64>,
+    #[serde(rename = "powerW")]
+    pub power_w: Option<f64>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Memory {
+    #[serde(rename = "usedGB")]
+    pub used_gb: Option<f64>,
+    #[serde(rename = "totalGB")]
+    pub total_gb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    #[serde(rename = "readMBs")]
+    pub read_mbs: Option<f64>,
+    #[serde(rename = "writeMBs")]
+    pub write_mbs: Option<f64>,
+    #[serde(rename = "usedGB")]
+    pub used_gb: Option<f64>,
+    #[serde(rename = "totalGB")]
+    pub total_gb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    #[serde(rename = "downloadKBs")]
+    pub download_kbs: Option<f64>,
+    #[serde(rename = "uploadKBs")]
+    pub upload_kbs: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Process {
+    pub pid: i64,
+    pub name: Option<String>,
+    pub cpu_usage: Option<f64>,
+    #[serde(rename = "memoryMB")]
+    pub memory_mb: Option<f64>,
+    pub gpu_util_percent: Option<f64>,
+    #[serde(rename = "gpuMemoryMB")]
+    pub gpu_memory_mb: Option<f64>,
+    pub is_system: Option<bool>,
+}
+
+pub struct AgentClient {
+    agent: ureq::Agent,
+    base: String,
+    token: String,
+}
+
+impl AgentClient {
+    pub fn new(host: &str, port: u16, token: String) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(6)))
+            .build()
+            .into();
+        Self {
+            agent,
+            base: format!("http://{host}:{port}"),
+            token,
+        }
+    }
+
+    /// Liveness probe (no auth required). Returns the raw health JSON.
+    pub fn health(&self) -> Result<String, String> {
+        let mut resp = self
+            .agent
+            .get(&format!("{}/health", self.base))
+            .call()
+            .map_err(|e| e.to_string())?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot, String> {
+        let mut resp = self
+            .agent
+            .get(&format!("{}/snapshot", self.base))
+            .header("X-Pulse-Token", &self.token)
+            .call()
+            .map_err(|e| friendly(&e))?;
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).map_err(|e| format!("bad agent JSON: {e}"))
+    }
+
+    pub fn kill(&self, pid: i64) -> Result<String, String> {
+        let body = serde_json::json!({ "pid": pid }).to_string();
+        let mut resp = self
+            .agent
+            .post(&format!("{}/processes/kill", self.base))
+            .header("X-Pulse-Token", &self.token)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(|e| friendly(&e))?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())
+    }
+
+    /// POST /power — action: "shutdown" | "restart" | "cancel".
+    /// Both ok:true and ok:false (e.g. cancel with nothing pending, rc 1116)
+    /// come back as HTTP 200; the caller parses the body.
+    pub fn power(&self, action: &str) -> Result<String, String> {
+        let body = serde_json::json!({ "action": action }).to_string();
+        let mut resp = self
+            .agent
+            .post(&format!("{}/power", self.base))
+            .header("X-Pulse-Token", &self.token)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(|e| friendly(&e))?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn friendly(e: &ureq::Error) -> String {
+    let s = e.to_string();
+    if s.contains("401") {
+        return "agent rejected the token (401)".into();
+    }
+    if s.contains("403") {
+        return "action denied by agent policy (403)".into();
+    }
+    if s.contains("timeout") || s.contains("Timeout") {
+        return "agent timed out".into();
+    }
+    s
+}

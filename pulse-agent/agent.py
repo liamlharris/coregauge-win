@@ -1,0 +1,2631 @@
+#!/usr/bin/env python3
+"""
+Pulse Windows Agent — live PC stats + process/power control over LAN HTTP.
+
+Part of the Pulse project (iPhone PC monitor). Protocol spec: PROTOCOL.md
+Companion app: CoreGauge Mac/iOS companion app.
+
+Run:  python agent.py            (or run_agent.bat)
+Deps: psutil  (pip install psutil)
+
+Security: binds 0.0.0.0 on the configured port (home LAN only — never port-forward).
+Token auth on all endpoints except /health. Kill/power gated by config flags.
+"""
+
+import atexit
+import base64
+import hmac
+import json
+import math
+import os
+import platform
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import urllib.request
+from collections import deque
+from urllib.parse import parse_qs
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import psutil
+
+try:
+    import win32pdh  # pywin32 — per-process GPU memory/util (optional)
+except ImportError:
+    win32pdh = None  # absent: per-process GPU stats degrade to null
+
+if getattr(sys, "frozen", False):
+    # PyInstaller bundle: keep config/logs next to the .exe, NOT in the
+    # temporary _MEI extraction dir (else the token regenerates every run).
+    HERE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.json")
+LOG_PATH = os.path.join(HERE, "agent.log")
+
+DEFAULT_CONFIG = {
+    "port": 8770,
+    "token": "",                    # generated (uuid4 hex) on first run if empty
+    "enableKill": True,
+    "enablePower": True,
+    "powerDelaySeconds": 10,
+    "sampleIntervalSeconds": 1.0,
+    "processListCap": 100,
+    "topPerMetric": 60,
+    "liveWindowSeconds": 10.0,  # client-active window keeping the agent
+                                # in live (~1 Hz) update mode
+    "idleUpdateSeconds": 60.0,  # quiet-mode collect ceiling (phone app
+                                # closed): snapshot refreshed lazily
+    "historyEnabled": True,       # 15 s /history recording (PROTOCOL.md)
+    "historyRetentionHours": 48,  # clamped 1..168 by NUMERIC_CONFIG
+    "bindHost": "0.0.0.0",        # interface to bind (0.0.0.0 or 127.0.0.1)
+}
+
+# Numeric config fields: (min, max, cast). Sanitized ONCE at load so no
+# handler/thread ever has to guard against a hand-edited config.json again:
+# invalid values fall back to the DEFAULT_CONFIG value, out-of-range values
+# are clamped — every correction is logged.
+NUMERIC_CONFIG = {
+    "port": (1, 65535, int),
+    "sampleIntervalSeconds": (0.1, 60.0, float),
+    "processListCap": (1, 1000, int),
+    "topPerMetric": (1, 1000, int),
+    "powerDelaySeconds": (0, 3600, int),
+    "liveWindowSeconds": (1.0, 600.0, float),
+    "idleUpdateSeconds": (5.0, 86400.0, float),
+    "historyRetentionHours": (1, 168, int),
+}
+BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled")
+
+
+def _coerce_bounded_num(raw, lo, hi, cast):
+    """Coerce raw to a finite number clamped to [lo, hi]; returns (val, clamped)."""
+    if isinstance(raw, bool):  # bool is an int subclass — not a number here
+        raise ValueError("boolean is not a number")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError("non-finite number")
+    val = cast(raw)
+    if not math.isfinite(val):
+        raise ValueError("non-finite number")
+    if not (lo <= val <= hi):
+        return min(max(val, lo), hi), True
+    return val, False
+
+
+def _sanitize_config(file_cfg: dict) -> dict:
+    """Coerce the known numeric/bool keys of a config file to safe values.
+    Unknown keys pass through untouched. Never raises."""
+    out = dict(file_cfg)
+    for key, (lo, hi, cast) in NUMERIC_CONFIG.items():
+        if key not in file_cfg:
+            continue
+        raw = file_cfg[key]
+        try:
+            val, clamped = _coerce_bounded_num(raw, lo, hi, cast)
+            if clamped:
+                log(f"config: {key}={raw!r} out of range [{lo}, {hi}]; clamped to {val}")
+        except (TypeError, ValueError, OverflowError):
+            val = cast(DEFAULT_CONFIG[key])
+            log(f"config: {key}={raw!r} invalid; using default {val}")
+        out[key] = val
+    for key in BOOL_CONFIG:
+        if key not in file_cfg or isinstance(file_cfg[key], bool):
+            continue
+        raw = file_cfg[key]
+        # bool("false") would be True — parse the common hand-edited forms
+        # as intended instead of trusting Python truthiness.
+        if isinstance(raw, str):
+            val = raw.strip().lower() not in ("false", "0", "no", "off", "")
+        elif isinstance(raw, (int, float)):
+            val = bool(raw)
+        else:
+            val = bool(DEFAULT_CONFIG[key])
+        log(f"config: {key}={raw!r} is not a boolean; using {val}")
+        out[key] = val
+    if "token" in out and not isinstance(out["token"], str):
+        log("config: token is not a string; regenerating")
+        out["token"] = ""
+    if "bindHost" in out:
+        bh = out["bindHost"]
+        if not isinstance(bh, str) or not bh.strip():
+            log(f"config: bindHost={bh!r} invalid; using default {DEFAULT_CONFIG['bindHost']!r}")
+            out["bindHost"] = DEFAULT_CONFIG["bindHost"]
+        else:
+            out["bindHost"] = bh.strip()
+    return out
+
+
+# Processes that must never be killed via the API (critical Windows processes).
+KILL_DENYLIST = {
+    "system idle process", "system", "registry", "memory compression",
+    "smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe",
+    "winlogon.exe", "searchindexer.exe", "spoolsv.exe",
+    "svchost.exe", "conhost.exe", "dllhost.exe", "explorer.exe",
+    "dwm.exe",
+}
+
+# Names commonly associated with Windows system processes (for the isSystem flag).
+SYSTEM_NAMES = KILL_DENYLIST | {
+    "taskhostw.exe", "runtimebroker.exe",
+    "sihost.exe", "fontdrvhost.exe", "lsaiso.exe", "securityhealthservice.exe",
+    "msmpeng.exe", "nissrv.exe", "usersystemservice.exe",
+}
+
+# --- concurrent-kill guard --------------------------------------------------
+# TerminateProcess on an already-dead process succeeds silently while any
+# handle to it is still open, so two concurrent kills of one pid can BOTH
+# report 200 (caught by test_stress.py's kill race). _kill_lock serializes
+# the check-and-kill critical section; _recent_kills remembers pids we
+# killed (pid -> (create_time, monotonic deadline)) so a duplicate kill
+# within _RECENT_KILL_TTL answers 404 instead of a second 200. A pid the OS
+# reused for a DIFFERENT process (different create_time) stays killable.
+# Pinned by test_kill_race.py.
+_kill_lock = threading.Lock()
+_recent_kills: dict = {}
+_RECENT_KILL_TTL = 5.0
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+# ---- CPU temperature via the elevated sensor sidecar -----------------------
+# Desktop Ryzen CPUs expose no user-mode temperature API on Windows (no ACPI
+# thermal zones, no root\wmi classes, no perf-counter instances; psutil
+# exports nothing on Windows). AMD's official route is its Ryzen Master
+# driver stack, which only answers elevated processes — so sensor_sidecar.py
+# runs elevated (Task Scheduler task "PulseSensorSidecar", installed once via
+# tools\install-sidecar-task.ps1) and serves the reading on 127.0.0.1:8771.
+# Agent side: 2 s cache + 0.5 s timeout, so a dead/absent sidecar never slows
+# a sample. PULSE_SENSOR_URL env var overrides the URL (tests).
+SIDECAR_SENSORS_URL = os.environ.get(
+    "PULSE_SENSOR_URL", "http://127.0.0.1:8771/sensors")
+_sidecar_cache = {"ts": 0.0, "temp": None}
+_sidecar_lock = threading.Lock()
+
+
+def _sensor_sidecar_temperature():
+    """Last CPU temp from the sidecar (deg C) or None. Never raises."""
+    now = time.time()
+    with _sidecar_lock:
+        if now - _sidecar_cache["ts"] < 2.0:
+            return _sidecar_cache["temp"]
+    temp = None
+    try:
+        req = urllib.request.Request(SIDECAR_SENSORS_URL,
+                                     headers={"User-Agent": "pulse-agent"})
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        updated_at = data.get("updatedAt")
+        if (not isinstance(updated_at, (int, float))
+                or isinstance(updated_at, bool)
+                or not math.isfinite(float(updated_at))
+                or (now - float(updated_at)) > 10.0):
+            temp = None
+        else:
+            t = data.get("cpuTempC")
+            if (isinstance(t, (int, float)) and not isinstance(t, bool)
+                    and math.isfinite(float(t)) and 0.0 < float(t) < 150.0):
+                temp = round(float(t), 1)
+    except Exception:
+        temp = None
+    with _sidecar_lock:
+        _sidecar_cache["ts"] = now
+        _sidecar_cache["temp"] = temp
+    return temp
+
+
+# ---- /history recording (PROTOCOL.md "GET /history") ----------------------
+HISTORY_SCHEMA = 1
+HISTORY_INTERVAL = 15        # seconds — the grid every sample t lands on
+HISTORY_DIR_NAME = "history"
+HISTORY_FSYNC_EVERY = 20     # lines between fsyncs (plus one at shutdown)
+HISTORY_MAX_LIMIT = 2000
+HISTORY_DEFAULT_LIMIT = 1000
+
+AGENT_ID_PATH = os.path.join(HERE, "agent_id.json")
+
+
+_helper_failures_logged = set()
+_helper_failures_lock = threading.Lock()
+
+
+def _log_helper_failure_once(name: str, exc) -> None:
+    """Round-7 pointer 1: every counter helper hides failures behind an
+    except — log the FIRST failure of each helper once, so a 'null
+    forever' field gets noticed instead of silently degrading."""
+    with _helper_failures_lock:
+        if name in _helper_failures_logged:
+            return
+        _helper_failures_logged.add(name)
+    log(f"history: {name}() failed ({exc!r}); its field stays null "
+        "until the helper works again")
+
+
+def _note_helper_ok(name: str) -> None:
+    """Round-8 LOW: a brief failure at boot must not use up the only
+    one-shot log line — clear the flag on success so a later, lasting
+    failure gets reported again."""
+    with _helper_failures_lock:
+        _helper_failures_logged.discard(name)
+
+
+# ---- power-user round: throttle vocabulary + per-core times + smi path ----
+# NVML throttle bits do NOT follow the vocabulary order (review r16-N2).
+# THROTTLE_BITS maps NVML bit values to names; this is the EXACT table the
+# Linux agent uses (pulse-linux agent.py) — keep both in sync.
+THROTTLE_VOCAB = [
+    "gpu_idle",
+    "sw_power_cap",
+    "sw_thermal_slowdown",
+    "hw_slowdown",
+    "hw_thermal_slowdown",
+    "hw_power_brake_slowdown",
+    "sync_boost",
+    "applications_clocks_setting",
+    "display_clocks_setting",
+]
+THROTTLE_BITS = {
+    0x001: "gpu_idle",
+    0x002: "applications_clocks_setting",
+    0x004: "sw_power_cap",
+    0x008: "hw_slowdown",
+    0x010: "sync_boost",
+    0x020: "sw_thermal_slowdown",
+    0x040: "hw_thermal_slowdown",
+    0x080: "hw_power_brake_slowdown",
+    0x100: "display_clocks_setting",
+}
+_NAME_TO_BIT = {name: bit for bit, name in THROTTLE_BITS.items()}
+
+
+def _parse_throttle_reasons(raw):
+    """nvidia-smi clocks_event_reasons.active hex bitmask -> active reason
+    names in the PINNED vocabulary order (PROTOCOL.md), mapped via the NVML
+    bit table (THROTTLE_BITS) -- bit POSITIONS do NOT follow the vocabulary
+    order (review r16-N2). Unknown bits are SKIPPED (never invented
+    strings); empty mask -> [] (not throttled); unparseable -> None (the
+    field degrades to null)."""
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        mask = int(raw, 16)
+    except ValueError:
+        return None
+    return [name for name in THROTTLE_VOCAB
+            if mask & _NAME_TO_BIT.get(name, 0)]
+
+
+def _cpu_times_per_core():
+    """[(busy, total)] seconds per LOGICAL core, ordered by core index.
+    Same busy/idle convention as _cpu_times (Windows: busy = user +
+    system; interrupt/dpc time is inside kernel time — do NOT add, it
+    would double-count). None when psutil raises or reports no usable
+    cores."""
+    try:
+        cores = psutil.cpu_times(percpu=True)
+        _note_helper_ok("_cpu_times_per_core")
+    except Exception as e:
+        _log_helper_failure_once("_cpu_times_per_core", e)
+        return None
+    out = []
+    for c in cores or []:
+        busy = c.user + c.system
+        total = busy + c.idle
+        if total > 0:
+            out.append((busy, total))
+    return out or None
+
+
+# nvidia-smi path, resolved ONCE and cached (reviewer r22 pointer b). NEVER
+# a bare name: Windows CreateProcess searches the application directory and
+# cwd before PATH, so a bare "nvidia-smi" can be hijacked by a planted exe.
+# DCH drivers ship System32\nvidia-smi.exe; pre-DCH drivers ship
+# %ProgramFiles%\NVIDIA Corporation\NVSMI\. Any OSError (including
+# PermissionError) at resolve time = unavailable for the process life.
+_NVIDIA_SMI_PATH = None
+_NVIDIA_SMI_RESOLVED = False
+
+
+_NVIDIA_SMI_NEG_RECHECK = 600.0  # r23-Q3: recheck "not found" every 10 min
+_NVIDIA_SMI_NEG_AT = None        # monotonic time when None was cached
+
+
+def _reset_nvidia_smi_cache():
+    """r23-Q3: a spawn raising FileNotFoundError means the cached path
+    vanished — re-resolve on the next call."""
+    global _NVIDIA_SMI_PATH, _NVIDIA_SMI_RESOLVED, _NVIDIA_SMI_NEG_AT
+    _NVIDIA_SMI_PATH = None
+    _NVIDIA_SMI_RESOLVED = False
+    _NVIDIA_SMI_NEG_AT = None
+
+
+def _resolve_nvidia_smi():
+    """Absolute nvidia-smi path or None (cached; see _NVIDIA_SMI_PATH).
+    r23-Q3: a FOUND path caches for the process lifetime (driver updates
+    replace the file at the same path); a "not found" result is rechecked
+    every _NVIDIA_SMI_NEG_RECHECK seconds — isfile only, NO spawn, so the
+    sweep rates are unchanged — a driver installed mid-session is picked
+    up within 10 minutes."""
+    global _NVIDIA_SMI_PATH, _NVIDIA_SMI_RESOLVED, _NVIDIA_SMI_NEG_AT
+    if _NVIDIA_SMI_RESOLVED:
+        if _NVIDIA_SMI_PATH is not None:
+            return _NVIDIA_SMI_PATH
+        if (_NVIDIA_SMI_NEG_AT is not None
+                and time.monotonic() - _NVIDIA_SMI_NEG_AT
+                < _NVIDIA_SMI_NEG_RECHECK):
+            return None
+    _NVIDIA_SMI_RESOLVED = True
+    _NVIDIA_SMI_NEG_AT = time.monotonic()
+    candidates = []
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidates.append(os.path.join(system_root, r"System32", "nvidia-smi.exe"))
+    program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    candidates.append(os.path.join(
+        program_files, r"NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"))
+    for path in candidates:
+        # os.path.isfile never raises (OSError -> False), r23-Q3.
+        if os.path.isfile(path):
+            _NVIDIA_SMI_PATH = path
+            break
+    if _NVIDIA_SMI_PATH is None:
+        log("nvidia-smi: not found at any known location — GPU fields stay null")
+    return _NVIDIA_SMI_PATH
+
+
+def _cpu_times():
+    """(busy_seconds, total_seconds) system-wide since boot, via psutil.
+    Windows-shaped (round-7 pointer 1): psutil's Windows cpu_times has
+    (user, system, idle, interrupt, dpc) — NO irq/softirq/steal (those
+    are Linux-only; reading them raised AttributeError into the except
+    and made this return None on EVERY Windows tick). psutil's system
+    already excludes idle, and interrupt/dpc time is inside kernel time
+    (GetSystemTimes), so busy = user + system; adding interrupt/dpc
+    would double-count kernel time."""
+    try:
+        times = psutil.cpu_times()
+        busy = times.user + times.system
+        total = busy + times.idle
+        _note_helper_ok("_cpu_times")
+        return busy, total
+    except Exception as e:
+        _log_helper_failure_once("_cpu_times", e)
+        return None
+
+
+def _net_counters_by_dev():
+    """{iface: (rx_bytes, tx_bytes)} per non-loopback interface."""
+    try:
+        counters = psutil.net_io_counters(pernic=True) or {}
+        out = {}
+        for name, c in counters.items():
+            low = name.lower()
+            if name == "lo" or low.startswith("loopback") \
+                    or "loopback" in low or "pseudo" in low:
+                continue
+            out[name] = (c.bytes_recv, c.bytes_sent)
+        _note_helper_ok("_net_counters_by_dev")
+        return out
+    except Exception as e:
+        _log_helper_failure_once("_net_counters_by_dev", e)
+        return {}
+
+
+def _disk_counters_by_dev():
+    """{device: (read_bytes, write_bytes)} per physical disk."""
+    try:
+        counters = psutil.disk_io_counters(perdisk=True) or {}
+        _note_helper_ok("_disk_counters_by_dev")
+        return {dev: (c.read_bytes, c.write_bytes)
+                for dev, c in counters.items()}
+    except Exception as e:
+        _log_helper_failure_once("_disk_counters_by_dev", e)
+        return {}
+
+
+def _mem_counters():
+    """(total_bytes, available_bytes) from virtual memory."""
+    try:
+        mem = psutil.virtual_memory()
+        _note_helper_ok("_mem_counters")
+        return mem.total, mem.available
+    except Exception as e:
+        _log_helper_failure_once("_mem_counters", e)
+        return 0, 0
+
+
+def _swap_counters():
+    """(total_bytes, free_bytes); (0, 0) when no pagefile/swap."""
+    try:
+        swap = psutil.swap_memory()
+        _note_helper_ok("_swap_counters")
+        return swap.total, swap.free
+    except Exception as e:
+        _log_helper_failure_once("_swap_counters", e)
+        return 0, 0
+
+
+def _cpu_temperature():
+    """Sidecar-first CPU temp chain (Sampler._cpu_temperature)."""
+    return Sampler._cpu_temperature()
+
+
+def _reject_constant(name):
+    """json.loads accepts NaN/Infinity tokens by default; the writer uses
+    allow_nan=False, so such a token in a day file is foreign corruption.
+    Reject it (ValueError -> the line is skipped like any unparseable
+    line) instead of letting it poison the deque or abort a repair
+    (round-8 LOW)."""
+    raise ValueError(f"non-finite constant in history file: {name}")
+
+
+def _rfc3339(epoch: float) -> str:
+    """The wire timestamp form: RFC 3339 UTC with the Z designator."""
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_rfc3339(value):
+    """epoch seconds for the wire form (RFC 3339 UTC with Z, optional
+    fractional seconds — amendment 10), or None. Deliberately strict: a
+    numeric offset or anything else is a 400, not a guess."""
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    body = value[:-1]
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(body, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        return dt.timestamp()
+    return None
+
+
+def _finite_or_none(x):
+    """Amendment 4: one NaN/inf token makes the app's whole page fail to
+    decode. Non-finite numbers become null; _write_sample's
+    allow_nan=False is the belt-and-braces behind this guard."""
+    if x is None:
+        return None
+    try:
+        val = float(x)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _round_or_none(val, ndigits):
+    """round(_finite_or_none(val), ndigits); None passes through."""
+    val = _finite_or_none(val)
+    return None if val is None else round(val, ndigits)
+
+
+def _dev_delta(prev, cur, idx):
+    """(total, reset) for one counter family (amendment 3): sum the
+    per-device deltas across devices present in BOTH snapshots; a device
+    whose counters went backwards (interface down/up, hotplug, 32-bit
+    wrap) is excluded and flags a reset — the caller nulls that field for
+    this window instead of clamping to 0. New devices join at the next
+    tick; vanished ones drop out. (None, False) when a snapshot is
+    missing."""
+    if prev is None or cur is None:
+        return None, False
+    total = 0
+    reset = False
+    for dev, pair in cur.items():
+        old = prev.get(dev)
+        if old is None:
+            continue  # new device: joins at the next tick
+        delta = pair[idx] - old[idx]
+        if delta < 0:
+            reset = True
+            continue
+        total += delta
+    return total, reset
+
+
+def _load_agent_id() -> str:
+    """Stable per-install identity (PROTOCOL.md /history). uuid4 on first
+    run, saved next to config.json, never changes — the app keys its
+    per-PC history store by it, because host:port changes with DHCP. A
+    corrupt file is regenerated LOUDLY: silently minting a new identity
+    every boot would orphan every stored history."""
+    try:
+        with open(AGENT_ID_PATH, "r", encoding="utf-8") as f:
+            val = json.load(f)
+        aid = val.get("agentId") if isinstance(val, dict) else None
+        if isinstance(aid, str) and aid:
+            return aid
+        log("agent_id.json is corrupt; regenerating the agent identity")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        log(f"agent_id.json unreadable ({e}); regenerating the agent identity")
+    aid = str(uuid.uuid4())
+    try:
+        tmp = AGENT_ID_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"agentId": aid}, f)
+        os.replace(tmp, AGENT_ID_PATH)
+    except OSError as e:
+        log(f"could not save agent_id.json ({e}); identity is session-only")
+    return aid
+
+
+class MalformedBody(Exception):
+    """Request body was fully read (per Content-Length) but is not parseable
+    JSON. Answered 400 — PROTOCOL.md promises a uniform 400 for malformed
+    bodies on every route, checked after auth and before routing."""
+
+
+class MalformedContentLength(Exception):
+    """Content-Length is present but unparseable, empty, or ambiguous
+    (duplicate headers with different values) — a framing error. Answered
+    400 with the connection CLOSED: the real body extent is unknown, so
+    nothing left on the socket can be trusted for keep-alive."""
+
+
+LOG_MAX_BYTES = 2 * 1024 * 1024  # rotate agent.log once it reaches this size
+
+def _rotate_log_if_needed() -> None:
+    """Size-based rotation for unattended operation: agent.log -> agent.log.1
+    (one backup kept). Never raises — a rotation failure must not kill the
+    agent; worst case the log just keeps growing until the next attempt."""
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) >= LOG_MAX_BYTES:
+            backup = LOG_PATH + ".1"
+            if os.path.exists(backup):
+                os.remove(backup)
+            os.replace(LOG_PATH, backup)
+    except OSError:
+        pass
+
+def log(msg: str) -> None:
+    line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    try:
+        _rotate_log_if_needed()
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_config(path: str = CONFIG_PATH) -> dict:
+    """Load config; generate a token if none is set.
+
+    Preservation rule: an existing-but-unreadable config.json is NEVER
+    overwritten — it may hold the token the app stores, or user settings
+    recoverable by hand. In that case run on defaults + an in-memory token.
+    """
+    cfg = dict(DEFAULT_CONFIG)
+    readable = False
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                file_cfg = json.load(f)
+            if not isinstance(file_cfg, dict):
+                raise TypeError("config root must be a JSON object")
+            cfg.update(_sanitize_config(file_cfg))
+            readable = True
+        except (OSError, ValueError, TypeError) as e:
+            log(f"config.json unreadable ({e}); running with defaults, file left intact")
+    if not cfg.get("token"):
+        cfg["token"] = uuid.uuid4().hex
+        if readable or not os.path.exists(path):
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=2)
+                os.chmod(path, 0o600)
+                log(f"generated new token -> {path}")
+            except OSError as e:
+                log(f"could not persist token ({e}); using in-memory token")
+        else:
+            log("config.json exists but is unreadable — using in-memory token; "
+                "fix the file and restart for a stable token")
+    return cfg
+
+
+def get_os_version() -> str:
+    """e.g. 'Windows 11 Pro' via the registry; falls back to platform info."""
+    if os.name == "nt":
+        try:
+            import winreg
+            key = winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            )
+            product = winreg.QueryValueEx(key, "ProductName")[0]
+            disp = ""
+            try:
+                disp = winreg.QueryValueEx(key, "DisplayVersion")[0]
+            except OSError:
+                pass
+            return f"{product} {disp}".strip()
+        except OSError:
+            pass
+    return platform.platform()
+
+
+def _gpu_sort_key(entry: dict):
+    """Sort key for GPU memory: null (no GPU context) sorts last."""
+    val = entry.get("gpuMemoryMB")
+    return (val is not None, val if val is not None else 0.0)
+
+
+def _gpu_util_sort_key(entry: dict):
+    """Sort key for GPU utilization %: null (no GPU context) sorts last."""
+    val = entry.get("gpuUtilPercent")
+    return (val is not None, val if val is not None else 0.0)
+
+
+def _round_gpu_mb(val):
+    return round(val, 1) if val is not None else None
+
+
+def _round_gpu_util(val):
+    """Clamp 0-100, 1 decimal; None passes through (no GPU context)."""
+    if val is None:
+        return None
+    return round(min(100.0, max(0.0, float(val))), 1)
+
+
+# ---- r23-B1: ONE bounded spawn shape for every nvidia-smi call ----
+# subprocess.run(timeout=6) is NOT bounded on the timeout path: CPython
+# kills the child, then waits forever (Windows: process.communicate();
+# POSIX: process.wait()). An NVML kernel hang therefore wedges the
+# calling thread (sampler or history recorder) forever, and a hung
+# driver costs the full timeout every cycle because the extras backoff
+# never covered the main 5-field query.
+_GPU_QUERY_FIELDS = ("name,temperature.gpu,utilization.gpu,"
+                     "memory.used,memory.total")
+_GPU_MAIN_TIMEOUT = 6.0      # main 5-field query (sampler + history)
+_GPU_HISTORY_FIELDS = (_GPU_QUERY_FIELDS + ",power.draw")
+                            # r25-Q2: the history recorder's own fallback
+                            # query — power.draw is valid on every driver
+                            # (unsupported prints [N/A]), so idle rows
+                            # carry gpuPowerW without extra spawns.
+_GPU_WEDGE_COOLDOWN = 600.0  # r23-B1 wedge latch: a process that survives
+                             # kill() = driver stuck in the kernel
+_gpu_wedge_until = 0.0       # monotonic deadline; 0.0 = no latch
+_gpu_wedge_logged = False
+
+
+def _parse_power_w(s):
+    """Tolerant power.draw parse (r25-Q2): '[N/A]', empty or garbage ->
+    None; a bare wattage float -> float. Never raises."""
+    if s is None:
+        return None
+    s = s.strip().strip("[]").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _gpu_spawn(query_fields, timeout, clock=None):
+    """Bounded Popen spawn for nvidia-smi (r23-B1). NEVER raises, NEVER
+    wedges the caller: Popen + communicate(timeout); on timeout kill()
+    then communicate(timeout=1) in its OWN try — an NVML kernel hang can
+    block TerminateProcess. If the killed process STILL won't exit, the
+    wedge latch stops all spawning for _GPU_WEDGE_COOLDOWN and logs ONCE
+    (otherwise every retry leaks a stuck process + 2 reader threads).
+    Returns (status, stdout_or_None, diagnostic_or_None); status is
+    "ok" | "error" | "timeout" (latched calls report "timeout" without
+    spawning). The diagnostic is stdout+stderr: real nvidia-smi prints
+    the invalid-field message to STDOUT with rc=2 and leaves stderr
+    empty (verified on Linux 620.85.02), so a stderr-only diagnostic
+    can never settle power_only on a real driver."""
+    global _gpu_wedge_until, _gpu_wedge_logged
+    smi = _resolve_nvidia_smi()
+    if smi is None:
+        return "error", None, None
+    now = clock() if clock is not None else time.monotonic()
+    if now < _gpu_wedge_until:
+        return "timeout", None, None  # latched: driver stuck in kernel
+    try:
+        proc = subprocess.Popen(
+            [smi, f"--query-gpu={query_fields}",
+             "--format=csv,noheader,nounits"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except FileNotFoundError:
+        _reset_nvidia_smi_cache()  # r23-Q3: cached path vanished
+        return "error", None, None
+    except (OSError, subprocess.SubprocessError):
+        return "error", None, None
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass  # an already-exited child raises PermissionError (OSError)
+        try:
+            proc.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            # r23-B1 wedge latch: kill() did not finish — driver stuck in
+            # the kernel. Stop spawning for the cooldown; log ONCE.
+            _gpu_wedge_until = now + _GPU_WEDGE_COOLDOWN
+            if not _gpu_wedge_logged:
+                _gpu_wedge_logged = True
+                log("nvidia-smi: killed process did NOT exit (kernel-stuck?) "
+                    "— GPU spawning paused for 10 min (wedge latch)")
+        except (OSError, ValueError):
+            pass  # stream-closed race — the child is gone
+        return "timeout", None, None
+    except (OSError, ValueError):
+        return "error", None, None
+    if proc.returncode == 0 and (out or "").strip():
+        if _gpu_wedge_logged:
+            # r25: per-episode wedge log — the latch expired and spawns
+            # work again; say so once (otherwise a second wedge episode
+            # hours later logs nothing).
+            _gpu_wedge_logged = False
+            log("nvidia-smi: recovered — GPU spawning resumed")
+        return "ok", out, None
+    diag = ((out or "") + "\n" + (err or "")).strip()
+    return "error", None, (diag or None)
+
+
+class Sampler(threading.Thread):
+    """1 Hz collector; caches the latest snapshot for HTTP handlers."""
+
+    def __init__(self, config: dict, clock=None, wall=None):
+        super().__init__(daemon=True, name="pulse-sampler")
+        self.config = config
+        self.snapshot = None
+        self._wall = wall or time.time
+        self.started = self._wall()
+        self._proc_map = {}
+        self._last_net = psutil.net_io_counters()
+        self._last_disk = psutil.disk_io_counters()
+        # power-user round (exact mirror of pulse-linux r18-r22):
+        self._clock = clock or time.monotonic  # injectable (sweep tests)
+        self._last_tick = self._clock()
+        self._gpu = None
+        self._last_gpu_poll = 0.0
+        self._gpu_power_unsupported = False  # power.draw "[N/A]": stop
+        self._smi_style = None          # nvidia-smi field spelling that
+                                        # worked; None until discovered
+        self._smi_backoff_until = None  # skip extras this long after a timeout
+        self._gpu_main_backoff_until = None  # r25-B2: main-query timeout backoff (monotonic) — gates ONLY the main query; extras keeps _smi_backoff_until
+        self._power_only_set_at = None  # when power_only settled (reprobe clock)
+        self._combined_fails = 0        # consecutive probe-phase failures
+        self._combined_retry_at = None  # when to retry the probe phase
+        self._last_cpu_per_core = _cpu_times_per_core() or []
+        self._os_version = get_os_version()
+        self._pc_name = platform.node()
+        psutil.cpu_percent(interval=None)  # baseline for delta semantics
+        # Adaptive live/idle update mode (see run() + note_activity()):
+        self._last_activity = self._wall()  # last authenticated client req
+        self._collect_lock = threading.Lock()  # loop vs on-demand collect
+        self._last_collect_mono = self._clock()
+        # PDH per-process GPU stats state (opened lazily, retried every 60 s on failure):
+        self._pdh_query = None
+        self._pdh_counters = []
+        self._pdh_retry_at = 0.0
+        self._pdh_failing = False
+        self._pdh_logged = set()  # first-failure log keys (mode, handle/path)
+
+    # ---- Adaptive update mode (live vs idle) ----
+    # "Live" = a client made an authenticated request within
+    # liveWindowSeconds (phone app open / PulseWin polling): collect at
+    # sampleIntervalSeconds. "Idle" = clients quiet (phone closed): collect
+    # at most every idleUpdateSeconds — the snapshot keeps being served but
+    # refreshes lazily. The FIRST /snapshot after idle pulls a synchronous
+    # on-demand collect (handler thread, under _collect_lock, ~1 s) so a
+    # reopened app sees fresh data immediately. /health pings do NOT count
+    # as activity (monitoring loops must not keep the agent live).
+    def note_activity(self) -> None:
+        self._last_activity = self._wall()
+
+    def _is_live(self) -> bool:
+        return (self._wall() - self._last_activity) <= self._cfg_num(
+            "liveWindowSeconds", 10.0, 1.0, 600.0)
+
+    def _cfg_num(self, key: str, default: float, lo: float, hi: float) -> float:
+        """Validated config read — a hand-edited bad value never raises."""
+        raw = self.config.get(key, default)
+        try:
+            val, _ = _coerce_bounded_num(raw, lo, hi, float)
+            return val
+        except (TypeError, ValueError, OverflowError):
+            return float(default)
+
+    def snapshot_age(self) -> float:
+        if self.snapshot is None:
+            return float("inf")
+        return self._clock() - self._last_collect_mono
+
+    def collect_now(self) -> None:
+        """On-demand synchronous collect (handler thread). Serialized with
+        the sampler loop by _collect_lock; replaces the cached snapshot."""
+        with self._collect_lock:
+            if self.snapshot_age() <= 2.0:
+                return
+            self.snapshot = self._collect()
+            self._last_collect_mono = self._clock()
+
+    # ---- Per-process GPU stats via PDH (optional, pywin32) ----
+    # GPU Process Memory Dedicated+Shared Usage (bytes) SUM per pid = the
+    # Task-Manager-style GPU memory column; GPU Engine "Utilization
+    # Percentage" (0-100 per engine instance pid_..._eng_N_engtype_X) follows
+    # the AGENT_GPU.md contract: SUM each engine type's instances per pid,
+    # then report the LARGEST of those sums (clamped 0-100 on the wire).
+    # PDH computes the percentage over the real interval between
+    # CollectQueryData calls: an instantaneous rate at the ~1 Hz live
+    # cadence, a window average at the idle cadence.
+    _PDH_GPU_COUNTERS = (
+        (r"\GPU Process Memory(*)\Dedicated Usage", "mem"),
+        (r"\GPU Process Memory(*)\Shared Usage", "mem"),
+        (r"\GPU Engine(*)\Utilization Percentage", "util"),
+    )
+
+    def _gpu_process_stats(self):
+        """({pid: GPU MiB}, {pid: busiest engine-type utilization %}).
+
+        The query handle is opened once and reused (PDH handles are not
+        thread-safe, but every collect runs under _collect_lock). GPU
+        Engine's "Utilization Percentage" is delta-style: the opening
+        collect only establishes the base, so the first cycle returns
+        empty and the next (~1 s later) reads real values. Counters that
+        cannot be added (missing set) or whose read transiently fails
+        (instance churn) are skipped PER COUNTER — mem and util degrade
+        independently to null; only a total query failure disables both.
+        """
+        if win32pdh is None:
+            return {}, {}
+        now = self._clock()
+        if now < self._pdh_retry_at:
+            return {}, {}
+        try:
+            opened_now = False
+            if self._pdh_query is None:
+                opened_now = True
+                self._pdh_query = win32pdh.OpenQuery()
+                self._pdh_counters = []
+                for path, mode in self._PDH_GPU_COUNTERS:
+                    try:
+                        self._pdh_counters.append(
+                            (mode, win32pdh.AddCounter(self._pdh_query, path)))
+                    except Exception as e:
+                        key = (mode, path)
+                        if key not in self._pdh_logged:
+                            self._pdh_logged.add(key)
+                            log(f"gpu process stats: counter unavailable "
+                                f"({path}): {e}; that GPU field stays null")
+                if not self._pdh_counters:
+                    raise RuntimeError("no GPU PDH counters available")
+            win32pdh.CollectQueryData(self._pdh_query)
+            self._pdh_failing = False
+            self._pdh_retry_at = 0.0
+            if opened_now:
+                # Base collect only: delta-style counters (GPU Engine
+                # Utilization Percentage) have no valid formatted value
+                # until a SECOND collect establishes the base. This cycle
+                # returns empty; the next (~1 s later) reads real values.
+                return {}, {}
+            mem_out, util_out = {}, {}
+            type_sums = {}  # (pid, engine type) -> summed utilization %
+            for mode, handle in self._pdh_counters:
+                try:
+                    values = win32pdh.GetFormattedCounterArray(
+                        handle, win32pdh.PDH_FMT_DOUBLE)
+                except Exception as e:
+                    # Transient PDH flakiness (e.g. a GPU-context process
+                    # churning between collect and read): skip this counter
+                    # this cycle — never take the whole query down.
+                    key = (mode, id(handle))
+                    if key not in self._pdh_logged:
+                        self._pdh_logged.add(key)
+                        log(f"gpu process stats: {mode} read failed "
+                            f"({e}); will retry next cycle")
+                    continue
+                for item, val in values.items():
+                    m = re.search(r"pid_(\d+)_luid", str(item))
+                    if not m:
+                        continue
+                    pid = int(m.group(1))
+                    val = float(val or 0.0)
+                    if mode == "mem":
+                        mem_out[pid] = mem_out.get(pid, 0.0) + val / 1048576.0
+                    else:
+                        m2 = re.search(r"_engtype_(\w+)", str(item))
+                        et = m2.group(1) if m2 else "?"
+                        key = (pid, et)
+                        type_sums[key] = type_sums.get(key, 0.0) + val
+            for (pid, _et), total in type_sums.items():
+                if total > util_out.get(pid, 0.0):
+                    util_out[pid] = total
+            return mem_out, util_out
+        except Exception as e:
+            if self._pdh_query is not None:
+                try:
+                    win32pdh.CloseQuery(self._pdh_query)
+                except Exception:
+                    pass
+                self._pdh_query = None
+                self._pdh_counters = []
+            self._pdh_retry_at = now + 60.0
+            if not self._pdh_failing:
+                self._pdh_failing = True
+                log(f"gpu process stats: PDH query unavailable ({e}); "
+                    "per-process GPU data disabled (retrying in 60s)")
+            return {}, {}
+
+    # ---- GPU via nvidia-smi (polled every ~2 s, cached) ----
+    def _poll_gpu(self, now: float) -> None:
+        if now - self._last_gpu_poll < 2.0:
+            return
+        self._last_gpu_poll = now
+        # r23-B1: a hung driver must not cost a 6 s spawn every cycle.
+        # r25-B2: the main query gets its OWN deadline field in the
+        # sampler clock domain — sharing _smi_backoff_until with extras
+        # meant one main timeout (wall clock, pre-r25) blocked extras
+        # for ~56 years (monotonic never reaches wall+30).
+        if (self._gpu_main_backoff_until is not None
+                and now < self._gpu_main_backoff_until):
+            self._gpu = None  # r25-Q3 rule: gated => never the old dict
+            return
+        status, out, _err = _gpu_spawn(_GPU_QUERY_FIELDS, _GPU_MAIN_TIMEOUT,
+                                       self._clock)
+        if status == "timeout":
+            # Hung driver (or wedge latch): back off, drop the gpu object.
+            self._gpu_main_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+            self._gpu = None
+            return
+        if status != "ok":
+            self._gpu = None  # no NVIDIA GPU / nvidia-smi unavailable
+            return
+        try:
+            row = out.strip().splitlines()[0]
+            name, temp, util, m_used, m_total = [s.strip() for s in row.split(",")]
+            self._gpu = {
+                "usage": float(util),
+                "temperature": float(temp),
+                "memoryUsedGB": round(float(m_used) / 1024.0, 2),
+                "memoryTotalGB": round(float(m_total) / 1024.0, 2),
+                "name": name,
+            }
+        except (ValueError, IndexError):
+            self._gpu = None  # malformed row
+            return
+        # Power-user extras: tolerant power.draw + throttle bitmask. A
+        # SEPARATE query on purpose — the strict 5-field parse above must
+        # not degrade on old drivers missing clocks_event_reasons. Both
+        # fields degrade independently to null.
+        power_w, throttle = self._poll_gpu_extras()
+        if self._gpu is not None:
+            self._gpu["powerW"] = power_w
+            self._gpu["throttleReasons"] = throttle
+
+    # nvidia-smi extras state machine — EXACT mirror of pulse-linux
+    # r18-r22 (the Linux machine is the reference implementation; do not
+    # branch on platform).
+    _SMI_EXTRAS_BACKOFF = 30.0  # seconds; a hung driver must not cost
+                                # an extras timeout every cycle
+    _POWER_ONLY_REPROBE = 600.0  # power_only may be a misread of a
+                                 # transient first-probe error — re-probe
+                                 # the combined spellings every 10 min
+    _SMI_COMBINED_RETRY = 30.0   # degraded mode retries the combined
+                                 # query this often (power-only meanwhile)
+
+    @staticmethod
+    def _is_invalid_field(err):
+        """True when nvidia-smi reports the FIELD NAME as unknown (not a
+        transient busy/driver error). The only evidence that justifies
+        settling on power_only: a boot-time "NVML busy" must not lock out
+        throttle data for the whole run."""
+        return bool(err) and "is not a valid field" in err.lower()
+
+    def _parse_extras_line(self, out):
+        """(power_w, throttle) from the first CSV line of an ok query."""
+        parts = [s.strip() for s in out.strip().splitlines()[0].split(",")]
+        power_w = self._power_value(parts[0]) if parts else None
+        throttle = _parse_throttle_reasons(parts[1]) if len(parts) >= 2 else None
+        return power_w, throttle
+
+    def _power_value(self, raw):
+        """power.draw field -> watts (1 dp), or None. Any bracket
+        placeholder ("[N/A]", "[Not Supported]", ...) marks the field
+        unsupported and stops future retries."""
+        if raw.startswith("["):
+            self._gpu_power_unsupported = True
+            return None
+        try:
+            return round(float(raw), 1)
+        except ValueError:
+            return None
+
+    def _smi(self, query_fields):
+        """nvidia-smi --query-gpu=<query_fields> --format=csv,noheader,nounits
+        -> ("ok"|"error"|"timeout", stdout-or-None, diagnostic-or-None);
+        never raises. Thin wrapper over the shared bounded spawn shape
+        _gpu_spawn (r23-B1: ONE Popen shape for every nvidia-smi spawn —
+        kill()+communicate(timeout=1) in its own try, plus the wedge
+        latch for a kernel-stuck driver); 2 s timeout. The status lets
+        callers tell "field name wrong" (fall back once) from "driver
+        hung" (stop this cycle). Windows specifics live in _gpu_spawn:
+        absolute RESOLVED path (never bare — CreateProcess searches the
+        app directory and cwd before PATH, so a bare "nvidia-smi" can be
+        hijacked), CREATE_NO_WINDOW (mandatory under pythonw), and
+        text=True with errors="replace" (an OEM codepage can break
+        text decoding)."""
+        return _gpu_spawn(query_fields, 2.0, self._clock)
+
+    def _poll_gpu_extras(self):
+        """(powerW, throttleReasons) from tolerant nvidia-smi queries.
+        Never raises; fields degrade to None independently. Runs inside
+        the same 2 s gate as _poll_gpu. Subprocess timeout is 2 s.
+        Spelling memory (_smi_style: None|modern|legacy|power_only): the
+        first spelling that works is remembered. power_only settles ONLY
+        when BOTH spellings come back invalid-field AND re-probes the
+        combined spellings every _POWER_ONLY_REPROBE seconds; ANY failing
+        query (error or timeout) puts extras on the 30 s backoff; a probe
+        phase failing 3x in a row degrades to power-only per cycle with
+        the probe phase retried every _SMI_COMBINED_RETRY seconds; any
+        bracket placeholder in power.draw sets _gpu_power_unsupported and
+        the power-only branches stop spawning entirely. Only the FIRST
+        GPU is read — same scope as the gpu object itself.
+        EXACT mirror of pulse-linux r22 (reviewer Q1: keep the single
+        counter; settle only when both spellings are invalid)."""
+        power_w = throttle = None
+        now = self._clock()
+        if (self._smi_backoff_until is not None
+                and now < self._smi_backoff_until):
+            return None, None
+        style = self._smi_style
+        if style == "power_only":
+            if now - (self._power_only_set_at or 0.0) >= self._POWER_ONLY_REPROBE:
+                # r20-Q2b: stamp the reprobe start — if it fails transiently
+                # the style stays power_only and the next reprobe waits
+                # another 10 min (was: the reprobe fired EVERY cycle until
+                # it settled — 3 spawns/cycle).
+                self._power_only_set_at = now
+                self._combined_fails = 0        # r21: fresh discovery attempt
+                self._combined_retry_at = None
+                style = None  # r19-Q1b: re-probe the combined spellings
+            else:
+                if self._gpu_power_unsupported:
+                    return None, None  # r21-A: [N/A] power — nothing to gain
+                status, out, _err = self._smi("power.draw")
+                if status == "timeout":
+                    self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+                    return None, None
+                if status == "ok" and out:
+                    power_w = self._power_value(out.strip().splitlines()[0].strip())
+                return power_w, None
+        # r20-Q2a + r21-Q2: degraded mode — a probe phase that keeps failing
+        # (a settled spelling, or undetermined discovery) drops to power-only
+        # per cycle (1 spawn) and retries the probe phase every
+        # _SMI_COMBINED_RETRY seconds. Undetermined keeps style None so a
+        # real answer can still settle it (path D was: 3 spawns per cycle
+        # forever — 90 spawns/60 s, reviewer-measured).
+        if (self._combined_fails >= 3
+                and now < (self._combined_retry_at or 0.0)):
+            if self._gpu_power_unsupported:
+                return None, None  # r21-A: nothing useful to spawn
+            status, out, _err = self._smi("power.draw")
+            if status == "timeout":
+                self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+                return None, None
+            if status == "ok" and out:
+                power_w = self._power_value(out.strip().splitlines()[0].strip())
+            else:
+                self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+            return power_w, None
+        legacy = style == "legacy"
+        fields = ("power.draw,clocks_throttle_reasons.active" if legacy
+                  else "power.draw,clocks_event_reasons.active")
+        status, out, err = self._smi(fields)
+        if status == "timeout":
+            self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+            return None, None
+        if status == "ok":
+            self._combined_fails = 0
+            if style is None:
+                self._smi_style = "legacy" if legacy else "modern"
+            return self._parse_extras_line(out)
+        # status == "error" (driver responsive; spelling wrong or driver busy):
+        if style in ("modern", "legacy"):
+            # r20-Q2a: count settled-spelling failures; after 3 in a row
+            # degraded mode kicks in (above).
+            self._combined_fails += 1
+            if self._combined_fails >= 3:
+                self._combined_retry_at = now + self._SMI_COMBINED_RETRY
+        invalid = self._is_invalid_field(err)
+        legacy_invalid = False  # r22: settle needs BOTH spellings invalid
+        if style is None and not legacy:
+            # undetermined: try the legacy spelling (< ~530 drivers) once
+            status, out, _err = self._smi("power.draw,clocks_throttle_reasons.active")
+            if status == "timeout":
+                self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+                return None, None
+            if status == "ok":
+                self._smi_style = "legacy"
+                self._combined_fails = 0
+                return self._parse_extras_line(out)
+            # r21-Q2: BOTH spellings failed (power may still work) — count
+            # the discovery failure so path D degrades instead of spawning
+            # 3x per cycle forever.
+            legacy_invalid = self._is_invalid_field(_err)  # r22 settle gate
+            self._combined_fails += 1
+            if self._combined_fails >= 3:
+                self._combined_retry_at = now + self._SMI_COMBINED_RETRY
+        # combined spellings unusable: power alone...
+        if not self._gpu_power_unsupported:
+            status, out, _err = self._smi("power.draw")
+            if status == "timeout":
+                self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+                return None, None
+            if status == "ok" and out:
+                power_w = self._power_value(out.strip().splitlines()[0].strip())
+                if self._smi_style is None and invalid and legacy_invalid:
+                    # settle ONLY when BOTH spellings came back invalid-field
+                    # (r22, reviewer Q1: modern-invalid + legacy-busy used to
+                    # settle on modern's evidence alone — a <530 driver with
+                    # a busy legacy query at boot lost 10 min of throttle
+                    # data until the reprobe; now: counted discovery fail).
+                    self._smi_style = "power_only"
+                    self._power_only_set_at = now
+            else:
+                # r19-Q1a: every query failed (driver mismatch etc.) — put
+                # the error case on the same 30 s backoff
+                self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+        else:
+            # power known unsupported AND combined unusable: stop re-probing
+            # every cycle too (r19-Q1a)
+            self._smi_backoff_until = now + self._SMI_EXTRAS_BACKOFF
+        return power_w, None
+
+    # ---- CPU temperature ----
+    # Chain (investigated 2026-12-13, Ryzen 7 5700X3D desktop):
+    #  1. Elevated sensor sidecar (sensor_sidecar.py, 127.0.0.1:8771) bridging
+    #     AMD's Ryzen Master SDK — desktop Ryzen exposes NO OS-level temp API
+    #     (no ACPI thermal zones, no root\wmi classes, no perf-counter
+    #     instances; psutil exports nothing on Windows), and AMD's driver
+    #     only answers elevated processes, hence the sidecar.
+    #  2. psutil sensors (Linux/FreeBSD; some Windows laptops report here).
+    #  3. None — correct when no source exists; the phone shows "n/a".
+    @staticmethod
+    def _cpu_temperature():
+        t = _sensor_sidecar_temperature()
+        if t is not None:
+            return t
+        try:
+            for sensors in psutil.sensors_temperatures().values():
+                for entry in sensors:
+                    if entry.current is not None and entry.current > 0:
+                        return round(entry.current, 1)
+        except Exception:
+            pass
+        return None
+
+    def _collect_processes(self):
+        now = time.time()
+        cores = max(1, psutil.cpu_count(logical=True) or 1)
+        gpu_mem, gpu_util = self._gpu_process_stats()  # ({}, {}) if absent
+        entries = []
+        seen = set()
+        for p in psutil.process_iter(["pid", "name"]):
+            pid = None
+            try:
+                pid = int(p.info["pid"])
+                name = p.info["name"] or "?"
+                if pid <= 0:
+                    continue
+                seen.add(pid)
+                proc = self._proc_map.get(pid)
+                if proc is None:
+                    proc = psutil.Process(pid)
+                    proc.cpu_percent(None)  # baseline tick -> 0 this round
+                    self._proc_map[pid] = proc
+                    cpu_raw = 0.0
+                else:
+                    cpu_raw = proc.cpu_percent(None)
+                mem_mb = proc.memory_info().rss / 1e6
+                # Task-Manager-style normalization: 100% = all cores busy.
+                cpu = min(100.0, cpu_raw / cores)
+                entries.append({
+                    "pid": pid,
+                    "name": name,
+                    "cpuUsage": round(cpu, 1),
+                    "memoryMB": round(mem_mb, 1),
+                    "gpuMemoryMB": _round_gpu_mb(gpu_mem.get(pid)),
+                    "gpuUtilPercent": _round_gpu_util(gpu_util.get(pid)),
+                    "isSystem": pid <= 4 or name.lower() in SYSTEM_NAMES,
+                })
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                if pid is not None:
+                    self._proc_map.pop(pid, None)
+                continue
+        # prune dead pids
+        self._proc_map = {pid: p for pid, p in self._proc_map.items() if pid in seen}
+
+        cap = int(self.config.get("processListCap", 100))
+        top = int(self.config.get("topPerMetric", 60))
+        by_cpu = sorted(entries, key=lambda e: e["cpuUsage"], reverse=True)[:top]
+        by_mem = sorted(entries, key=lambda e: e["memoryMB"], reverse=True)[:top]
+        lists = [by_cpu, by_mem]
+        if any(e.get("gpuMemoryMB") is not None for e in entries):
+            lists.append(sorted(entries, key=_gpu_sort_key, reverse=True)[:top])
+        if any(e.get("gpuUtilPercent") is not None for e in entries):
+            lists.append(sorted(entries, key=_gpu_util_sort_key, reverse=True)[:top])
+        union, ids = [], set()
+        # Interleave active top lists round-robin up to cap so every active
+        # metric keeps its top entries even when total processes > cap.
+        for i in range(max((len(lst) for lst in lists), default=0)):
+            for lst in lists:
+                if i >= len(lst):
+                    continue
+                e = lst[i]
+                if e["pid"] not in ids:
+                    ids.add(e["pid"])
+                    union.append(e)
+                    if len(union) >= cap:
+                        return union
+        return union
+
+    def _collect(self) -> dict:
+        now = self._clock()
+        elapsed = max(0.001, now - self._last_tick)
+        self._last_tick = now
+
+        cpu_pct = psutil.cpu_percent(interval=None)
+        try:
+            freq = psutil.cpu_freq()
+            clock = round(freq.current, 1) if freq and freq.current else None
+        except Exception:
+            clock = None
+
+        # Per-core deltas (power-user round): same convention as the
+        # aggregate. Delta-based on (busy, total) seconds per logical
+        # core; no baseline yet (or a core-count change) -> null for this
+        # cycle, then re-baselined.
+        per_core = None
+        cur_pc = _cpu_times_per_core()
+        if cur_pc:
+            if len(cur_pc) == len(self._last_cpu_per_core):
+                vals = []
+                for (b1, t1), (b0, t0) in zip(cur_pc, self._last_cpu_per_core):
+                    dt = t1 - t0
+                    # r23-Q4: clamp to 0..100 like the aggregate — Windows
+                    # per-CPU idle counters can step slightly backwards,
+                    # giving -0.3 or 100.4 without the clamp.
+                    vals.append(min(100.0, max(0.0, round(
+                        (b1 - b0) / dt * 100.0, 1)))
+                        if dt > 0 else 0.0)
+                per_core = vals
+            self._last_cpu_per_core = cur_pc
+
+        mem = psutil.virtual_memory()
+        swap_total, swap_free = _swap_counters()
+        net = psutil.net_io_counters()
+        disk = psutil.disk_io_counters()
+        if net is not None and self._last_net is not None:
+            net_dkb = max(0.0, (net.bytes_recv - self._last_net.bytes_recv) / elapsed / 1024.0)
+            net_ukb = max(0.0, (net.bytes_sent - self._last_net.bytes_sent) / elapsed / 1024.0)
+        else:
+            net_dkb = net_ukb = 0.0
+        if net is not None:
+            self._last_net = net
+        if disk is not None and self._last_disk is not None:
+            d_r = max(0.0, (disk.read_bytes - self._last_disk.read_bytes) / elapsed / 1e6)
+            d_w = max(0.0, (disk.write_bytes - self._last_disk.write_bytes) / elapsed / 1e6)
+        else:
+            d_r = d_w = 0.0
+        if disk is not None:
+            self._last_disk = disk
+
+        try:
+            du = psutil.disk_usage("C:\\")
+            disk_used_gb, disk_total_gb = du.used / 1e9, du.total / 1e9
+        except OSError:
+            disk_used_gb = disk_total_gb = 0.0
+
+        self._poll_gpu(self._clock())  # r25-B2: one clock domain (monotonic — extras compares against self._clock())
+
+        return {
+            # Snapshot shape version (PROTOCOL.md "Snapshot schema versioning"):
+            # additive fields never bump it; removals, renames and semantic
+            # changes do. Old clients ignore the field; new clients treat a
+            # missing value as 1.
+            "schema": 1,
+            # RFC 3339 UTC with the Z designator, exactly as PROTOCOL.md documents
+            # (kit clients parse this canonically; "+00:00" was the deviation).
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "pcName": self._pc_name,
+            "osVersion": self._os_version,
+            "uptime": round(time.time() - psutil.boot_time(), 1),
+            "cpu": {
+                "usage": round(cpu_pct, 1),
+                "temperature": self._cpu_temperature(),
+                "clockSpeed": clock,
+                "cores": psutil.cpu_count(logical=True) or 0,
+                "perCore": per_core,
+            },
+            "gpu": self._gpu,
+            "memory": {
+                "usedGB": round((mem.total - mem.available) / 1e9, 2),
+                "totalGB": round(mem.total / 1e9, 2),
+                # power-user round: null when no pagefile/swap configured
+                # (total 0) — same null-means-unavailable convention as
+                # cpu.temperature (PROTOCOL.md).
+                "swap": ({"usedGB": round(max(0.0, swap_total - swap_free) / 1e9, 2),
+                          "totalGB": round(swap_total / 1e9, 2)}
+                         if swap_total > 0 else None),
+            },
+            "disk": {
+                "readMBs": round(d_r, 2),
+                "writeMBs": round(d_w, 2),
+                "usedGB": round(disk_used_gb, 1),
+                "totalGB": round(disk_total_gb, 1),
+            },
+            "network": {
+                "downloadKBs": round(net_dkb, 1),
+                "uploadKBs": round(net_ukb, 1),
+            },
+            # power-user round: PSI is Linux-only; the Windows agent emits
+            # null (PROTOCOL.md) — the null-means-unavailable convention.
+            "pressure": None,
+            "processes": self._collect_processes(),
+        }
+
+    def run(self):
+        # Interval is validated EVERY tick: a bad config value must never kill
+        # the sampler thread. A dead sampler means permanent 503s that the
+        # supervisor cannot see (the process itself stays healthy).
+        interval = float(DEFAULT_CONFIG["sampleIntervalSeconds"])
+        fails = 0
+        was_live = True  # quiet startup log; transitions get logged
+        while True:
+            tick_start = self._clock()
+            # Adaptive cadence: live (client active) -> every interval;
+            # idle (clients quiet) -> at most every idleUpdateSeconds.
+            live = self._is_live()
+            target = interval if live else self._cfg_num(
+                "idleUpdateSeconds", 60.0, 5.0, 86400.0)
+            if live is not was_live:
+                log(f"sampler update mode: {'live' if live else 'idle'} "
+                    f"(collect every {target:g}s)")
+                was_live = live
+            age = self._clock() - self._last_collect_mono
+            collected = False
+            try:
+                raw = self.config.get("sampleIntervalSeconds", 1.0)
+                if (isinstance(raw, (int, float)) and not isinstance(raw, bool)
+                        and math.isfinite(float(raw))
+                        and 0.1 <= float(raw) <= 60.0):
+                    interval = float(raw)
+                if self.snapshot is None or live or age >= target:
+                    with self._collect_lock:
+                        self.snapshot = self._collect()
+                        self._last_collect_mono = self._clock()
+                    collected = True
+                    fails = 0
+            except Exception as e:  # keep serving the last good snapshot
+                fails += 1
+                log(f"sampler error ({e})" + (f" x{fails}" if fails > 2 else ""))
+                if fails > 5:
+                    time.sleep(5)
+                    continue
+            # PERIOD discipline (PROTOCOL.md promises a ~1 Hz update rate):
+            # _collect() itself costs 0.6-1.0 s on real hardware (nvidia-smi
+            # poll + full process scan + temp sensors). Sleeping the full
+            # interval AFTER a slow collect stretched the period to ~2 s.
+            # Sleep only the remainder; if a collect outlives the interval
+            # the loop simply runs back-to-back (period = collect time, the
+            # best achievable at that interval). Pinned by
+            # test_sampler_period.py.
+            elapsed = self._clock() - tick_start
+            if collected:
+                remaining = target - elapsed
+            else:
+                # idle + fresh enough: skip; wake within 1 s to notice a
+                # mode flip (or at the deadline to collect).
+                remaining = min(1.0,
+                                (self._last_collect_mono + target)
+                                - self._clock())
+            if not live:
+                # cap idle sleeps at 2 s so a client arriving mid-sleep
+                # flips the loop back to live cadence promptly
+                remaining = min(remaining, 2.0)
+            if remaining > 0.0:
+                time.sleep(remaining)
+
+
+class HistoryRecorder(threading.Thread):
+    """Dedicated 15 s-grid recorder with its OWN counter baselines.
+
+    The spec's flagged trap: sharing the sampler's _last_* baselines would
+    corrupt BOTH delta sets (each consumer advances the counters). This
+    thread does a lightweight collect (no process walk) on the UTC 15 s
+    grid; t is the END of each window. The first tick only establishes
+    baselines and writes nothing — the agent never writes synthetic or
+    interpolated samples, so downtime shows as a gap.
+
+    Persistence: history-YYYYMMDD.jsonl (UTC day), compact separators,
+    append+flush per line, fsync every HISTORY_FSYNC_EVERY lines and at
+    shutdown. The in-memory deque (loaded at startup, capped at the
+    retention) serves GET /history; JSONL is only for persistence.
+    """
+
+    def __init__(self, sampler, config: dict, agent_id: str, directory=None,
+                 wall=None, mono=None):
+        super().__init__(daemon=True, name="pulse-history")
+        # Injectable clocks (amendment 11): tests drive wall + monotonic
+        # together and never sleep 15 s. Defaults are the real clocks.
+        self._wall = wall or time.time
+        self._mono = mono or time.monotonic
+        self.sampler = sampler
+        self.config = config
+        self.agent_id = agent_id
+        self.enabled = bool(config.get("historyEnabled", True))
+        hours = config.get("historyRetentionHours", 48)
+        try:
+            hours = min(max(int(hours), 1), 168)
+        except (TypeError, ValueError):
+            hours = 48
+        self.retention_s = hours * 3600
+        self.sample_cap = max(1, int(self.retention_s // HISTORY_INTERVAL))
+        self.dir = directory if directory is not None else os.path.join(HERE, HISTORY_DIR_NAME)
+        self.samples: deque = deque(maxlen=self.sample_cap)
+        self.load_error = False
+        self._lock = threading.Lock()
+        self._last_cpu = None
+        self._last_net = None         # {iface: (rx, tx)} — per-device (amendment 3)
+        self._last_disk = None        # {dev: (read, write)} — per-device (amendment 3)
+        self._last_grid = None        # grid boundary the baselines belong to
+        self._last_t = None           # newest written/loaded t (epoch), monotonic guard
+        self._last_collect_mono = None  # mono time of the last _collect_light call
+        self._last_tick_mono = self._mono()  # liveness for /health history.stale
+        self._lines_since_sync = 0
+        self._last_written_path = None
+        self._stopped = threading.Event()
+        self._next_prune = self._wall() + 3600.0
+        self._gpu = None
+        self._gpu_absent = False
+        self._gpu_absent_at = 0.0  # r25-Q4: re-arm the absent latch every 600 s
+        self._gpu_history_fields = None  # r25-Q2: remembered 5-field fallback
+        self._clock_behind_logged = False  # round-7 P7: log once per episode
+        self._tick_error = None            # last _tick_once failure (run logging)
+
+    def _set_baselines(self, cpu, net_by, disk_by, grid, mono_now):
+        """Advance EVERY baseline together (amendment 1): each skip path
+        re-baselines, so the next measured window starts clean instead of
+        spanning the skipped gap."""
+        self._last_cpu = cpu
+        self._last_net = net_by
+        self._last_disk = disk_by
+        self._last_grid = grid
+        self._last_collect_mono = mono_now
+
+    def is_stale(self) -> bool:
+        """Amendment 6: /health reports history.stale when the newest tick
+        is older than 3 x interval while enabled — a wedged recorder loop
+        must not keep advertising healthy recording."""
+        if not self.enabled:
+            return False
+        return (self._mono() - self._last_tick_mono) > 3 * HISTORY_INTERVAL
+
+    # ---- persistence ----
+    def _day_path(self, epoch: float) -> str:
+        day = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y%m%d")
+        return os.path.join(self.dir, f"history-{day}.jsonl")
+
+    def _memorize_sample(self, sample: dict) -> str:
+        """Serialise FIRST with allow_nan=False (amendment 4), then append
+        to the deque. Caller holds self._lock. One NaN token makes the
+        app's whole page fail to decode, so a non-finite value must never
+        enter the deque or the file — the raise lands in the tick guard
+        and the tick is honestly lost."""
+        line = json.dumps(sample, separators=(",", ":"), allow_nan=False)
+        self.samples.append(sample)
+        return line
+
+    def _persist_sample(self, sample: dict, line: str) -> None:
+        """File I/O for one sample — NO lock held (round-7 pointer 6): a
+        slow disk or fsync must never stall the /history readers. Only the
+        recorder thread calls this, so the fsync counters need no lock."""
+        epoch = _parse_rfc3339(sample.get("t", ""))
+        path = self._day_path(epoch if epoch is not None else self._wall())
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            with open(path, "a", encoding="utf-8", newline="\n") as f:
+                f.write(line + "\n")
+                f.flush()
+                self._lines_since_sync += 1
+                self._last_written_path = path
+                if self._lines_since_sync >= HISTORY_FSYNC_EVERY:
+                    os.fsync(f.fileno())
+                    self._lines_since_sync = 0
+        except OSError as e:
+            log(f"history: append failed ({e}); sample stays in memory only")
+
+    def _write_sample(self, sample: dict) -> None:
+        """One-call form (tests + direct callers): memorise under the
+        caller's lock, then persist. run() calls the two phases separately
+        so disk I/O happens OUTSIDE the reader lock (round-7 pointer 6)."""
+        self._persist_sample(sample, self._memorize_sample(sample))
+
+    def _iter_day_files(self):
+        """(path, day_epoch) for every history day file, oldest first.
+        Foreign files in the directory are left alone."""
+        try:
+            names = sorted(os.listdir(self.dir))
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith("history-") and name.endswith(".jsonl")):
+                continue
+            day = name[len("history-"):-len(".jsonl")]
+            try:
+                day_epoch = datetime.strptime(day, "%Y%m%d").replace(
+                    tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                continue
+            yield os.path.join(self.dir, name), day_epoch
+
+    def _load_existing(self) -> None:
+        """Fill the deque from day files inside the retention window and
+        delete whole day files older than it. Torn tails (a line not
+        ending in a newline) and unparseable lines are skipped — a crash
+        mid-append must never poison the store."""
+        now = self._wall()
+        cutoff = now - self.retention_s
+        # Amendment 2: a bad RTC before NTP can leave future-dated samples
+        # in the store. Without quarantining them the monotonic rule would
+        # block EVERY write until the wall clock catches up (hours).
+        future_horizon = now + 3600
+        future_dropped = 0
+        repaired = 0  # day files rewritten after dropped lines (pointer 3)
+        loaded = []  # (t, sample) pairs awaiting the locked extend
+        try:
+            os.listdir(self.dir)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            self.load_error = True
+            log(f"history: store unreadable ({e}); /history answers 503")
+            return
+        for path, day_epoch in self._iter_day_files():
+            if day_epoch + 86400 < cutoff:
+                try:
+                    os.remove(path)
+                    log(f"history: pruned {os.path.basename(path)} (older than retention)")
+                except OSError:
+                    pass
+                continue
+            if day_epoch > future_horizon:
+                # Whole day file starts > 1 h in the future: quarantine it
+                # (*.future) instead of loading it — and instead of letting
+                # it poison the monotonic guard.
+                try:
+                    os.replace(path, path + ".future")
+                    log(f"history: discarding future samples "
+                        f"({os.path.basename(path)} quarantined as *.future)")
+                except OSError:
+                    pass
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    raw_lines = f.readlines()
+            except OSError:
+                log(f"history: could not read {os.path.basename(path)}; "
+                    "skipping it")
+                continue
+            kept = []  # (t, sample) surviving every filter, in FILE order
+            bad_drops = 0  # corruption/future drops — a rewrite reason
+            for line in raw_lines:
+                if not line.endswith("\n"):
+                    bad_drops += 1
+                    continue  # torn tail — repaired away below
+                try:
+                    sample = json.loads(line, parse_constant=_reject_constant)
+                except ValueError:
+                    bad_drops += 1
+                    continue
+                if not isinstance(sample, dict):
+                    bad_drops += 1
+                    continue
+                t = _parse_rfc3339(sample.get("t", ""))
+                if t is None:
+                    bad_drops += 1
+                    continue
+                if t <= cutoff:
+                    # Expired: filtered on every load and read — NOT a
+                    # rewrite reason (round-8 LOW: a straddling day file
+                    # would otherwise be rewritten on every startup).
+                    continue
+                if t > future_horizon:
+                    future_dropped += 1  # amendment 2, line level
+                    bad_drops += 1
+                    continue
+                kept.append((t, sample))
+            # Round-7 pointer 3: dropped lines must NOT stay in the file —
+            # new appends land behind them, and once the clock passes a
+            # dropped future timestamp the monotonic load guard discards
+            # every real line after it (hours of loss). Sort survivors by
+            # t (out-of-order lines heal in memory too) and rewrite the
+            # file atomically whenever the kept set differs from the read
+            # set or the order was wrong.
+            file_order = [t for (t, _) in kept]
+            kept.sort(key=lambda k: k[0])  # stable
+            out_of_order = file_order != [t for (t, _) in kept]
+            if bad_drops or out_of_order:
+                tmp = path + ".tmp"
+                try:
+                    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                        for (_, sample) in kept:
+                            f.write(json.dumps(sample, separators=(",", ":"),
+                                               allow_nan=False) + "\n")
+                        f.flush()
+                        os.fsync(f.fileno())  # durable BEFORE the swap
+                    os.replace(tmp, path)
+                    repaired += 1
+                    try:  # best effort: make the rename itself durable
+                        dfd = os.open(self.dir, os.O_RDONLY)
+                        try:
+                            os.fsync(dfd)
+                        finally:
+                            os.close(dfd)
+                    except OSError:
+                        pass
+                except (OSError, ValueError):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    log(f"history: could not repair {os.path.basename(path)}; "
+                        "stale lines stay (re-filtered on every load)")
+            for (t, sample) in kept:
+                loaded.append((t, sample))  # locked extend happens below
+        # Round-8 LOW: extend the deque UNDER the lock in one go — the
+        # HTTP server is already serving during the boot load, and
+        # list(deque) in /history can raise "deque mutated during
+        # iteration" against per-sample appends.
+        if loaded:
+            with self._lock:
+                for (t, sample) in loaded:
+                    if self._last_t is not None and t <= self._last_t:
+                        continue  # the monotonic guard applies to loads too
+                    self.samples.append(sample)
+                    self._last_t = t
+        if future_dropped:
+            log(f"history: discarding future samples "
+                f"({future_dropped} lines beyond now + 1h)")
+        if repaired:
+            log(f"history: repaired {repaired} day file(s) — dropped or "
+                "out-of-order lines removed so later loads cannot lose "
+                "real samples")
+
+    def _prune(self) -> None:
+        """Hourly (and at startup, via _load_existing): drop day files
+        wholly older than the retention, and deque entries that aged out."""
+        cutoff = self._wall() - self.retention_s
+        for path, day_epoch in list(self._iter_day_files()):
+            if day_epoch + 86400 < cutoff:
+                try:
+                    os.remove(path)
+                    log(f"history: pruned {os.path.basename(path)} (older than retention)")
+                except OSError:
+                    pass
+        # Round-8 LOW: leftover repair temps (crash between write and
+        # replace) and quarantined *.future files are never touched
+        # otherwise — drop them once older than the retention window.
+        try:
+            for name in os.listdir(self.dir):
+                if name.endswith(".tmp") or name.endswith(".future"):
+                    fpath = os.path.join(self.dir, name)
+                    try:
+                        if (self._wall() - os.path.getmtime(fpath)
+                                > self.retention_s):
+                            os.remove(fpath)
+                            log(f"history: pruned {name}")
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        with self._lock:
+            while self.samples:
+                t = _parse_rfc3339(self.samples[0].get("t", ""))
+                if t is None or t > cutoff:
+                    break
+                self.samples.popleft()
+
+    def stop(self) -> None:
+        """Signal the loop and fsync anything not yet durable (best effort;
+        SIGKILL leaves the last few lines to the torn-tail readers)."""
+        self._stopped.set()
+        if self._lines_since_sync and self._last_written_path:
+            try:
+                fd = os.open(self._last_written_path, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                self._lines_since_sync = 0
+            except OSError:
+                pass
+
+    # ---- GPU (spec: reuse the sampler's poll when <15 s old, else poll) ----
+    def _gpu_snapshot(self):
+        sam = self.sampler
+        gpu = getattr(sam, "_gpu", None)
+        # r25-B2: _last_gpu_poll is SAMPLER-CLOCK (monotonic) — the
+        # freshness check must read the same domain.
+        if gpu is not None and (sam._clock()
+                - getattr(sam, "_last_gpu_poll", 0.0)) < HISTORY_INTERVAL:
+            return gpu
+        if self._gpu_absent:
+            # r25-Q4: re-arm every 600 s — a driver installed mid-session
+            # must reach history too (matches the sampler resolver's
+            # negative-cache recheck window; a permanent latch would keep
+            # history null forever while the sampler recovers).
+            if time.monotonic() - self._gpu_absent_at < 600.0:
+                return None
+            self._gpu_absent = False
+        # r23-B1: shared bounded spawn shape (same wedge latch as the
+        # sampler) — the history thread must not wedge either.
+        # r25-Q2: the recorder's OWN fallback also carries power.draw —
+        # valid on every driver (unsupported cards print [N/A], not an
+        # invalid-field error), so idle-mode rows get gpuPowerW with no
+        # extra spawns. A driver rejecting the 6th field falls back to
+        # 5 fields and remembers that.
+        fields = self._gpu_history_fields or _GPU_HISTORY_FIELDS
+        status, out, _err = _gpu_spawn(fields, _GPU_MAIN_TIMEOUT,
+                                       getattr(sam, "_clock", None))
+        if status == "ok":
+            try:
+                row = out.strip().splitlines()[0]
+                parts = [s.strip() for s in row.split(",")]
+                name, temp, util, m_used, m_total = parts[:5]
+                self._gpu = {
+                    "usage": float(util),
+                    "temperature": float(temp),
+                    "memoryUsedGB": round(float(m_used) / 1024.0, 2),
+                    "memoryTotalGB": round(float(m_total) / 1024.0, 2),
+                    "name": name,
+                    "powerW": _parse_power_w(parts[5] if len(parts) > 5 else None),
+                }
+            except (ValueError, IndexError):
+                self._gpu = None
+        elif (status == "error" and _err
+                and "not a valid field" in _err
+                and self._gpu_history_fields is None):
+            # r25-Q2 safety net: driver rejects power.draw — 5 fields
+            # and remember it (never re-probe every tick).
+            self._gpu_history_fields = _GPU_QUERY_FIELDS
+            self._gpu = None
+        else:
+            self._gpu = None
+            if _resolve_nvidia_smi() is None:
+                # nvidia-smi not found at all: stop spawning every tick.
+                self._gpu_absent = True
+                self._gpu_absent_at = time.monotonic()
+                log("history: nvidia-smi not found; gpu* keys stay null")
+        return self._gpu
+
+    # ---- one grid tick ----
+    def _collect_light(self, now=None):
+        """The sample for the 15 s grid boundary at `now` (wall + mono
+        injectable — amendment 11), or None when the tick only establishes
+        baselines, wakes twice on one boundary, or a guard skips. Window
+        averages come from THIS recorder's own PER-DEVICE counter baselines
+        (never the sampler's), divided by the MEASURED monotonic elapsed
+        time (amendment 1: a suspend gap writes nothing and re-baselines —
+        a 6-hour sleep must never be stored as one 15 s average). A device
+        whose counters went backwards nulls its field for this window
+        (amendment 3 — never clamp to 0). Non-finite values become null
+        (amendment 4). Temps/memory/VRAM are instant readings at the tick."""
+        now = self._wall() if now is None else now
+        mono_now = self._mono()
+        grid = int(now // HISTORY_INTERVAL) * HISTORY_INTERVAL
+        cpu = _cpu_times()
+        net_by = _net_counters_by_dev()
+        disk_by = _disk_counters_by_dev()
+        if self._last_cpu is None or self._last_grid is None:
+            self._set_baselines(cpu, net_by, disk_by, grid, mono_now)
+            return None  # first tick: baselines only, nothing written
+        if grid == self._last_grid:
+            return None  # double wake on one boundary — never rewrite t
+        if grid < self._last_grid:
+            # Clock stepped backwards: skip AND re-baseline, so the
+            # recovery tick measures from here instead of spanning the
+            # backwards step with deltas from before it.
+            if not self._clock_behind_logged:   # round-7 pointer 7
+                log("history: clock behind last sample; tick skipped")
+                self._clock_behind_logged = True
+            self._set_baselines(cpu, net_by, disk_by, grid, mono_now)
+            return None
+        wall_jump = grid - self._last_grid
+        if wall_jump > 2 * HISTORY_INTERVAL:
+            # Round-7 pointer 2: CLOCK_MONOTONIC STOPS during suspend on
+            # Linux, so the measured-mono gap guard below never fires on a
+            # real sleep (elapsed looks like ~15 s after a 6 h suspend).
+            # The WALL grid jump catches suspends and forward clock steps
+            # on every platform: write nothing, re-baseline, let the gap
+            # show in the timeline.
+            log(f"history: wall-clock jump of {wall_jump:.0f}s (> 2 "
+                "intervals; suspend or clock step); tick skipped, "
+                "re-baselined")
+            self._set_baselines(cpu, net_by, disk_by, grid, mono_now)
+            return None
+        mono_elapsed = mono_now - self._last_collect_mono
+        if mono_elapsed <= 0:
+            return None  # same instant twice — nothing measurable
+        if mono_elapsed > 2 * HISTORY_INTERVAL:
+            # Amendment 1: suspend / stalled thread. Never store a
+            # multi-hour delta as one 15 s average: write nothing,
+            # re-baseline, and let the gap show in the timeline.
+            log(f"history: gap of {mono_elapsed:.0f}s (> 2 intervals); "
+                "tick skipped, re-baselined")
+            self._set_baselines(cpu, net_by, disk_by, grid, mono_now)
+            return None
+        prev_cpu, prev_net, prev_disk = self._last_cpu, self._last_net, self._last_disk
+        self._set_baselines(cpu, net_by, disk_by, grid, mono_now)
+        # CPU: aggregate counters — a backwards step nulls the field.
+        if cpu is None or prev_cpu is None:
+            cpu_pct = None
+        elif cpu[0] < prev_cpu[0] or cpu[1] < prev_cpu[1]:
+            cpu_pct = None  # counter reset — null, never clamp (amendment 3)
+        else:
+            dbusy = cpu[0] - prev_cpu[0]
+            dtotal = cpu[1] - prev_cpu[1]
+            cpu_pct = (dbusy / dtotal * 100.0) if dtotal > 0 else None
+        # Net + disk: per-device deltas; a reset nulls that direction only.
+        rx, rx_reset = _dev_delta(prev_net, net_by, 0)
+        tx, tx_reset = _dev_delta(prev_net, net_by, 1)
+        dr, dr_reset = _dev_delta(prev_disk, disk_by, 0)
+        dw, dw_reset = _dev_delta(prev_disk, disk_by, 1)
+        mem_total, mem_avail = _mem_counters()
+        swap_total, swap_free = _swap_counters()
+        gpu = self._gpu_snapshot()
+        # Monotonic writes (spec): never write t <= last t. A clock that
+        # went backwards skips the tick and says so in the log.
+        if self._last_t is not None and grid <= self._last_t:
+            if not self._clock_behind_logged:   # round-7 pointer 7
+                log("history: clock behind last sample; tick skipped")
+                self._clock_behind_logged = True
+            return None
+        self._last_t = grid
+        self._clock_behind_logged = False  # clock caught up; episode over
+        down = None if (rx_reset or rx is None) else \
+            _round_or_none(rx / mono_elapsed / 1024.0, 1)
+        up = None if (tx_reset or tx is None) else \
+            _round_or_none(tx / mono_elapsed / 1024.0, 1)
+        d_r = None if (dr_reset or dr is None) else \
+            _round_or_none(dr / mono_elapsed / 1e6, 2)
+        d_w = None if (dw_reset or dw is None) else \
+            _round_or_none(dw / mono_elapsed / 1e6, 2)
+        return {
+            "t": _rfc3339(grid),
+            "cpuUsage": _round_or_none(cpu_pct, 1),
+            "cpuTemp": _finite_or_none(_cpu_temperature()),
+            "gpuUsage": _round_or_none(gpu["usage"], 1) if gpu else None,
+            "gpuTemp": _round_or_none(gpu["temperature"], 1) if gpu else None,
+            "gpuMemUsedGB": _finite_or_none(gpu["memoryUsedGB"]) if gpu else None,
+            # power-user round: the snapshot's gpu.powerW (tolerant
+            # power.draw parsing) now feeds this key; null when the GPU is
+            # absent or power.draw is unsupported. The spec makes every
+            # history key nullable (HISTORY schema unchanged: the key
+            # already existed, it was simply always null).
+            # r25-Q2: a stale sampler GPU falls back to the recorder's own
+            # dict, which carries power.draw from its OWN 6-field query —
+            # gpuPowerW stays null only when power is truly unavailable
+            # ([N/A] / garbage / no GPU).
+            "gpuPowerW": _finite_or_none(gpu.get("powerW")) if gpu else None,
+            "memUsedGB": _round_or_none((mem_total - mem_avail) / 1e9, 2),
+            "swapUsedGB": _round_or_none(max(0.0, swap_total - swap_free) / 1e9, 2),
+            "downKBs": down,
+            "upKBs": up,
+            "diskReadMBs": d_r,
+            "diskWriteMBs": d_w,
+        }
+
+    def _tick_once(self) -> bool:
+        """One grid tick: collect, memorise under the lock, persist OUTSIDE
+        it (round-7 pointer 6 — a slow disk must never stall /history
+        readers). Liveness is stamped only after a tick COMPLETES without
+        an exception (pointer 4: a recorder throwing every tick must go
+        stale instead of advertising healthy recording). Returns True on
+        success; the exception (if any) lands in self._tick_error."""
+        try:
+            sample = self._collect_light()
+            if sample is not None:
+                with self._lock:
+                    line = self._memorize_sample(sample)
+                self._persist_sample(sample, line)
+            self._last_tick_mono = self._mono()  # completed-tick stamp
+            return True
+        except Exception as e:  # the recorder thread must survive any tick
+            self._tick_error = e
+            return False
+
+    def run(self):
+        if not self.enabled:
+            return
+        self._load_existing()
+        log(f"history: recording every {HISTORY_INTERVAL}s (retention "
+            f"{self.retention_s // 3600}h, {len(self.samples)} samples loaded)")
+        fails = 0
+        next_grid = None
+        while not self._stopped.is_set():
+            now = self._wall()
+            # Round-8 BLOCKER fix: KEEP the grid target across loop
+            # passes. Recomputing it from the fresh `now` on every wake
+            # moves the target to the NEXT boundary the moment one is
+            # crossed, so the loop waited forever and _tick_once was
+            # never reached (the recorder wrote nothing). Re-anchor only
+            # on the first pass, or when the clock stepped back by more
+            # than one interval.
+            if next_grid is None or next_grid - now > HISTORY_INTERVAL:
+                next_grid = (int(now // HISTORY_INTERVAL) + 1) * HISTORY_INTERVAL
+            rem = next_grid - now
+            if rem > 0:
+                # Round-7 pointer 5: wait in slices but NEVER fall through
+                # to a collect before the grid point — the first sample
+                # covers a full window, not a part-window.
+                if self._stopped.wait(min(rem, 5.0)):
+                    break  # shutdown while waiting for the boundary
+                continue
+            if self._tick_once():
+                fails = 0
+            else:
+                fails += 1
+                log(f"history tick failed ({self._tick_error})"
+                    + (f" x{fails}" if fails > 2 else ""))
+                if fails > 5:
+                    self._stopped.wait(5)  # interruptible backoff (round-8 LOW)
+            next_grid = None  # re-anchor from the post-tick time
+            if self._wall() >= self._next_prune:
+                self._next_prune = self._wall() + 3600.0
+                try:
+                    self._prune()
+                except Exception as e:
+                    log(f"history prune failed ({e})")
+        self.stop()  # idempotent: shutdown fsync
+
+
+def _history_response(rec, pc_name: str, query: str, now=None):
+    """GET /history logic, socket-free — tests drive it directly. Returns
+    (status, payload). Query params, every one optional: since (EXCLUSIVE
+    RFC 3339 Z), limit (1..2000, default 1000), cursor (opaque base64url
+    of the last returned t; cursor+since together is a 400)."""
+    if rec is None or not rec.enabled:
+        return 404, {"error": "history is disabled"}
+    if rec.load_error:
+        return 503, {"error": "history store unreadable"}
+    params = parse_qs(query or "", keep_blank_values=True)
+    if "cursor" in params and "since" in params:
+        return 400, {"error": "cursor and since are mutually exclusive"}
+    since_e = None
+    if "since" in params:
+        since_e = _parse_rfc3339(params["since"][0].strip())
+        if since_e is None:
+            return 400, {"error": "since must be RFC 3339 UTC ending in Z (optional fractional seconds)"}
+    limit = HISTORY_DEFAULT_LIMIT
+    if "limit" in params:
+        try:
+            limit = int(params["limit"][0].strip())
+        except ValueError:
+            return 400, {"error": "limit must be an integer"}
+        if not 1 <= limit <= HISTORY_MAX_LIMIT:
+            return 400, {"error": f"limit must be 1..{HISTORY_MAX_LIMIT}"}
+    now = time.time() if now is None else now
+    cutoff = now - rec.retention_s
+    with rec._lock:
+        samples_snapshot = list(rec.samples)
+    cutoff_iso = _rfc3339(math.floor(cutoff)) if cutoff >= 0 else None
+    retained = []
+    for sample in samples_snapshot:
+        ts = sample.get("t", "")
+        if (cutoff_iso is not None and isinstance(ts, str)
+                and len(ts) == 20 and ts[10] == "T" and ts[19] == "Z"
+                and ts >= "1970-01-01T00:00:00Z"):
+            if ts <= cutoff_iso:
+                continue
+            retained.append((ts, sample))
+        else:
+            t = _parse_rfc3339(ts)
+            if t is None or t <= cutoff:
+                continue
+            retained.append((t, sample))
+    if "cursor" in params:
+        raw_cursor = params["cursor"][0].strip()
+        try:
+            pad = "=" * (-len(raw_cursor) % 4)
+            decoded = base64.urlsafe_b64decode(raw_cursor + pad).decode("utf-8")
+        except ValueError:
+            return 400, {"error": "cursor is not a valid opaque cursor"}
+        cursor_t = _parse_rfc3339(decoded)
+        if cursor_t is None:
+            return 400, {"error": "cursor is not a valid opaque cursor"}
+        since_e = cursor_t  # a cursor IS a since: exclusive, same semantics
+    if since_e is None:
+        page = retained
+    else:
+        since_iso = _rfc3339(math.floor(since_e)) if since_e >= 0 else None
+        page = []
+        for tk, s in retained:
+            if isinstance(tk, str) and since_iso is not None:
+                if tk > since_iso:
+                    page.append((tk, s))
+            else:
+                t = _parse_rfc3339(tk) if isinstance(tk, str) else tk
+                if t is not None and t > since_e:
+                    page.append((tk, s))
+    out = [s for (_, s) in page[:limit]]
+    next_cursor = None
+    if len(page) > limit and out:
+        next_cursor = base64.urlsafe_b64encode(
+            out[-1]["t"].encode("utf-8")).decode("ascii").rstrip("=")
+    oldest = retained[0][1]["t"] if retained else None
+    return 200, {
+        "schema": HISTORY_SCHEMA,
+        "agentId": rec.agent_id,
+        "pcName": pc_name,
+        "intervalSeconds": HISTORY_INTERVAL,
+        "retentionSeconds": rec.retention_s,
+        "oldest": oldest,
+        "samples": out,
+        "nextCursor": next_cursor,
+    }
+
+
+SAMPLER_WATCHDOG_INTERVAL = 15.0  # seconds between sampler liveness checks
+
+
+def sampler_watchdog(is_alive, restart, sleep=time.sleep, interval=15.0,
+                     stop_check=None):
+    """Restart the sampler thread if it ever dies — defence in depth. The
+    sampler loop is already crash-proof, but an unforeseen thread death would
+    otherwise mean permanent 503s while the process looks healthy to the
+    supervisor. Injectable sleep/stop_check so unit tests can drive it.
+    Never raises: a failed restart is logged and retried next tick."""
+    while True:
+        if stop_check is not None and stop_check():
+            return
+        sleep(interval)
+        if not is_alive():
+            log("sampler thread died — restarting")
+            try:
+                restart()
+            except Exception as e:
+                log(f"sampler restart failed ({e}); will retry next tick")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PulseAgent/1"
+    protocol_version = "HTTP/1.1"
+    timeout = 30          # slow-client protection: idle socket timeout per request
+    MAX_BODY = 65536      # cap request body size
+
+    # ---- helpers ----
+    def _send(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # Client (e.g. the iPhone app) went away mid-response, or a
+            # stalled socket timed out on the write — neither is an error
+            # worth a traceback (which would be invisible under pythonw).
+            self.close_connection = True
+
+    def _client_ip(self) -> str:
+        try:
+            return self.client_address[0]
+        except Exception:
+            return "?"
+
+    def _hdr_all(self, name: str) -> list:
+        """Every value of a request header as a list. HTTP/0.9 requests get a
+        plain dict for self.headers (Python 3.14 stdlib: 'headers are not
+        expected at all'), which has no get_all() — treat those as empty."""
+        getter = getattr(self.headers, "get_all", None)
+        if getter is None:
+            return []
+        return getter(name) or []
+
+    def _te_unsafe(self) -> bool:
+        """True if the request announces a Transfer-Encoding this handler
+        cannot honour (anything other than absent/identity). Checked on EVERY
+        verb: an announced-but-unread body desyncs the keep-alive connection
+        (request-smuggling class), and chunked decoding is out of scope.
+        Duplicate/comma-joined headers are all inspected — any non-identity
+        coding anywhere in the list refuses the request."""
+        for value in self._hdr_all("Transfer-Encoding"):
+            for piece in value.split(","):
+                piece = piece.strip().lower()
+                if piece and piece != "identity":
+                    return True
+        return False
+
+    def _content_length(self) -> int:
+        """Resolve the request body length per RFC 9110 §8.6.
+
+        Returns the byte count: absent -> 0, negative -> clamped to 0 (legacy
+        behaviour, pinned by adversarial test #7). Raises MalformedContentLength
+        when the extent is not one unambiguous value: an unparseable or empty
+        token, or MULTIPLE Content-Length field values that disagree (a classic
+        request-smuggling vector — .get() would silently trust the first).
+        Duplicate headers carrying the SAME value, and the comma-joined
+        identical form, are accepted as one length."""
+        values = self._hdr_all("Content-Length")
+        if not values:
+            return 0
+        parts = []
+        for value in values:
+            for piece in value.split(","):
+                piece = piece.strip()
+                if not piece:
+                    raise MalformedContentLength() from None
+                try:
+                    parts.append(int(piece))
+                except ValueError:
+                    raise MalformedContentLength() from None
+        if len(set(parts)) > 1:
+            # Disagreeing values: the real extent is ambiguous -> framing error.
+            raise MalformedContentLength() from None
+        return parts[0] if parts[0] > 0 else 0
+
+    def _body_pending(self) -> bool:
+        """True if the request announces a body this handler will not read
+        (Content-Length present and nonzero, unparseable, or ambiguous). Any
+        response that leaves such a body unread MUST close the connection:
+        the leftover bytes would otherwise be parsed as the next request on a
+        keep-alive connection — a framing desync (self-smuggling class)."""
+        try:
+            return self._content_length() > 0
+        except MalformedContentLength:
+            return True
+
+    def _authorized(self) -> bool:
+        # compare_digest on str rejects non-ASCII; a crafted header must 401,
+        # not crash — so compare utf-8 bytes on both sides. OWS around the
+        # field value is not part of it (RFC 9110 §5.5): strip leading and
+        # trailing whitespace so a sloppily formatted client still auths.
+        # (Stripping cannot weaken the check — a forgery would still need the
+        # exact token bytes in the middle.)
+        sent = (self.headers.get("X-Pulse-Token") or "").strip().encode("utf-8", "surrogateescape")
+        expected = str(self.server.config["token"]).encode("utf-8")
+        return hmac.compare_digest(sent, expected)
+
+    def _reject_unauthorized(self):
+        log(f"AUDIT 401 unauthorized {self.command} "
+            f"{self.path.split('?', 1)[0]} from {self._client_ip()}")
+        if self._body_pending():
+            # Announced body stays unread (auth runs before body parsing) ->
+            # close, or the leftover bytes desync the keep-alive connection.
+            self.close_connection = True
+        return self._send(401, {"error": "unauthorized"})
+
+    def _read_json(self):
+        """Consume and parse the request body. Returns a dict, or None when the
+        body was oversized — in that case a 413 has already been sent and the
+        connection must be closed (caller should just return). Raises
+        MalformedBody when the body is not parseable JSON (caller: 400)."""
+        # Raises MalformedContentLength on unparseable or ambiguous (duplicate
+        # headers, different values) framing — caller: 400 + close.
+        length = self._content_length()
+        if length > self.MAX_BODY:
+            # Drain is unsafe (unbounded); close instead so keep-alive can't be
+            # desynced by leftover body bytes.
+            self.close_connection = True
+            self._send(413, {"error": "body too large"})
+            return None
+        try:
+            raw = self.rfile.read(length)
+        except OSError:  # socket.timeout/TimeoutError: stalled or truncated body
+            # Flaky-Wi-Fi client sent fewer bytes than Content-Length and went
+            # quiet. Answer 408 and close — never let the handler die on an
+            # uncaught exception (stderr is a null device under pythonw).
+            self.close_connection = True
+            try:
+                self._send(408, {"error": "request timeout"})
+            except OSError:
+                pass
+            return None
+        try:
+            return json.loads(raw or b"{}")
+        except (ValueError, RecursionError):
+            # Malformed JSON is bad input, not an empty object: PROTOCOL.md
+            # promises a uniform 400 on every route. RecursionError is caught
+            # too: deeply nested bodies (arrays nest at 2 bytes/level, so the
+            # ~17k-level scanner limit is reachable well under MAX_BODY) blow
+            # the parser stack — bad input, not a crash. The body was fully
+            # consumed per Content-Length, so the connection stays clean for
+            # keep-alive (unlike the 413/408 paths, which must close).
+            raise MalformedBody() from None
+
+    def log_message(self, fmt, *args):  # quiet default access log
+        pass
+
+    # ---- routes ----
+    def do_GET(self):
+        # Framing checks FIRST (mirror do_POST): Transfer-Encoding is never
+        # supported, and a GET never reads a body — announce one and the
+        # connection must close, or leftover bytes desync the keep-alive
+        # stream (self-smuggling class).
+        if self._te_unsafe():
+            self.close_connection = True
+            return self._send(400, {"error": "transfer-encoding not supported"})
+        try:
+            length = self._content_length()
+        except MalformedContentLength:
+            # Unparseable/ambiguous framing: uniform 400 + close (same family
+            # as the POST path), never a normal route answer.
+            self.close_connection = True
+            return self._send(400, {"error": "invalid content-length"})
+        if length > 0:
+            self.close_connection = True
+        path, _, query = self.path.partition("?")
+        if path == "/health":
+            payload = {
+                "ok": True, "version": 1,
+                "pcName": self.server.sampler._pc_name,
+            }
+            rec = getattr(self.server, "history", None)
+            if rec is not None:
+                # Additive identity advertisement (PROTOCOL.md /history):
+                # the app keys its per-PC history store by agentId. The
+                # features/history keys appear only when recording is on —
+                # their absence is the app's cue to never call /history.
+                payload["agentId"] = rec.agent_id
+                if rec.enabled:
+                    payload["features"] = ["history"]
+                    payload["history"] = {
+                        "schema": HISTORY_SCHEMA,
+                        "intervalSeconds": HISTORY_INTERVAL,
+                        "retentionSeconds": rec.retention_s,
+                        # Amendment 6: true when the newest tick is older
+                        # than 3 x interval — recording must not look
+                        # healthy once it has stalled.
+                        "stale": rec.is_stale(),
+                    }
+            return self._send(200, payload)
+        if not self._authorized():
+            return self._reject_unauthorized()
+        if path == "/snapshot":
+            return self._snapshot(query)
+        if path == "/history":
+            return self._history(query)
+        return self._send(404, {"error": "not found"})
+
+    def _snapshot(self, query: str):
+        """GET /snapshot — optional ?sort=cpu|memory|gpu|gpu_util
+        (case-insensitive).
+
+        Activity + freshness contract (PROTOCOL.md 'Update rate'): any
+        authenticated data/control request marks the agent live; the FIRST
+        /snapshot after an idle period pulls a synchronous on-demand collect
+        (under _collect_lock, ~1 s) so a reopened app sees fresh data instead
+        of a snapshot up to idleUpdateSeconds old.
+        """
+        sam = self.server.sampler
+        was_idle = not sam._is_live()
+        sam.note_activity()
+        sort = None
+        if query:
+            values = parse_qs(query, keep_blank_values=True).get("sort")
+            if values is not None:
+                sort = values[0].strip().lower()
+                if sort not in ("cpu", "memory", "gpu", "gpu_util"):
+                    return self._send(
+                        400, {"error": "sort must be cpu, memory, gpu or gpu_util"})
+        snap = sam.snapshot
+        if snap is None:
+            return self._send(503, {"error": "snapshot not ready yet"})
+        if was_idle and sam.snapshot_age() > 2.0:
+            try:
+                sam.collect_now()
+                snap = sam.snapshot
+            except Exception as e:
+                log(f"on-demand refresh failed ({e}); serving last good snapshot")
+                snap = sam.snapshot
+        if sort is None:
+            return self._send(200, snap)
+        procs = list(snap.get("processes") or [])
+        if sort == "gpu":
+            procs.sort(key=_gpu_sort_key, reverse=True)
+        elif sort == "gpu_util":
+            procs.sort(key=_gpu_util_sort_key, reverse=True)
+        elif sort == "memory":
+            procs.sort(key=lambda e: e.get("memoryMB") or 0.0, reverse=True)
+        else:
+            procs.sort(key=lambda e: e.get("cpuUsage") or 0.0, reverse=True)
+        cap = int(self.server.config.get("processListCap", 100))
+        payload = dict(snap)
+        payload["processes"] = procs[:cap]
+        return self._send(200, payload)
+
+    def _history(self, query: str):
+        """GET /history — retained samples. The logic lives in the
+        module-level _history_response so tests can drive it without a
+        socket; this only adapts it to the wire. An authenticated data
+        request marks the agent live, same contract as /snapshot."""
+        rec = getattr(self.server, "history", None)
+        if rec is None:
+            return self._send(404, {"error": "not found"})
+        self.server.sampler.note_activity()
+        code, payload = _history_response(rec, self.server.sampler._pc_name, query)
+        return self._send(code, payload)
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        # Unsafe request framing FIRST, before auth: a chunked (or otherwise
+        # unknown) body left unread would desync the keep-alive connection —
+        # the classic request-smuggling vector. Refuse uniformly (no route
+        # info leaks to unauthenticated clients) and close the connection.
+        # _te_unsafe() inspects EVERY TE header (duplicates/comma-joined).
+        if self._te_unsafe():
+            self.close_connection = True
+            return self._send(400, {"error": "transfer-encoding not supported"})
+        if not self._authorized():
+            return self._reject_unauthorized()
+        # An authenticated control request means a client is active: keep
+        # the agent in live update mode (same contract as /snapshot).
+        self.server.sampler.note_activity()
+        try:
+            body = self._read_json()
+        except MalformedContentLength:
+            # Framing error: real body extent unknown -> 400 + close, so no
+            # leftover bytes can desync the connection.
+            self.close_connection = True
+            return self._send(400, {"error": "invalid content-length"})
+        except MalformedBody:
+            # Uniform bad-input answer BEFORE routing (no route info leaks,
+            # matches PROTOCOL.md). Body was consumed -> keep-alive stays valid.
+            return self._send(400, {"error": "malformed JSON"})
+        if body is None:  # oversized body: 413 already sent, connection closing
+            return
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "body must be a JSON object"})
+
+        if path == "/processes/kill":
+            return self._kill(body)
+        if path == "/power":
+            return self._power(body)
+        return self._send(404, {"error": "not found"})
+
+    def _kill(self, body: dict):
+        cfg = self.server.config
+        if not cfg.get("enableKill", True):
+            return self._send(403, {"error": "kill is disabled in config"})
+        pid = body.get("pid")
+        if not isinstance(pid, int) or pid <= 4:
+            return self._send(400, {"error": "invalid pid"})
+        if pid == os.getpid():
+            log(f"AUDIT KILL self-refused pid={pid} from {self._client_ip()}")
+            return self._send(403, {"error": "cannot kill the agent itself"})
+        # Check-and-kill is serialized (see _kill_lock above); the HTTP
+        # response is sent OUTSIDE the lock so a slow client can never hold
+        # it. Returns (status, payload).
+        with _kill_lock:
+            status, payload = self._kill_locked(pid)
+        return self._send(status, payload)
+
+    def _kill_locked(self, pid: int):
+        """Critical section of _kill — MUST be called with _kill_lock held.
+
+        Returns (status, payload). Guards against the concurrent-kill race:
+        TerminateProcess on an already-dead process succeeds silently while
+        any handle to it is open, so without the _recent_kills registry two
+        simultaneous kills of one pid would BOTH answer 200.
+        """
+        # Prune expired duplicate-kill guards.
+        now_mono = time.monotonic()
+        for stale in [p for p, (_, dl) in _recent_kills.items() if now_mono >= dl]:
+            del _recent_kills[stale]
+        try:
+            proc = psutil.Process(pid)
+            name = proc.name()
+        except psutil.NoSuchProcess:
+            return 404, {"error": "no such process"}
+        except psutil.AccessDenied:
+            return 403, {"error": "access denied"}
+        # Duplicate-kill guard: a process we killed moments ago can still be
+        # enumerable by psutil while handles to it are open, and killing it
+        # again would "succeed" -> a second bogus 200. Same create_time as
+        # our recorded kill (or unreadable) => already gone => 404. A pid the
+        # OS reused for a DIFFERENT process (different create_time) stays
+        # killable.
+        prev = _recent_kills.get(pid)
+        if prev is not None:
+            try:
+                cur_ct = proc.create_time()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                cur_ct = None
+            if cur_ct is None or abs(cur_ct - prev[0]) < 1e-6:
+                return 404, {"error": "no such process"}
+        # Never kill our own supervision chain: the supervisor process itself
+        # (matched by script name in the cmdline) or the direct parent (the
+        # agent normally runs as the supervisor's child). A buggy client must
+        # not be able to defeat auto-restart by targeting the wrong pid.
+        protected = pid == os.getppid()
+        if not protected:
+            try:
+                cl = proc.cmdline() or []
+                protected = any("supervise_agent.py" in c for c in cl)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                protected = False
+        if protected:
+            log(f"AUDIT KILL DENIED (supervision chain): pid={pid} name={name} from {self._client_ip()}")
+            return 403, {"error": "the agent's supervisor is protected"}
+        if name.lower() in KILL_DENYLIST:
+            log(f"AUDIT KILL DENIED (denylist): pid={pid} name={name} from {self._client_ip()}")
+            return 403, {"error": f"{name} is a protected system process"}
+        try:
+            killed_ct = proc.create_time()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            killed_ct = None
+        try:
+            proc.kill()
+            if killed_ct is not None:
+                _recent_kills[pid] = (killed_ct, now_mono + _RECENT_KILL_TTL)
+            log(f"AUDIT KILL ok: pid={pid} name={name} from {self._client_ip()}")
+            return 200, {"ok": True, "killed": {"pid": pid, "name": name}}
+        except psutil.NoSuchProcess:
+            return 404, {"error": "no such process"}
+        except psutil.AccessDenied:
+            return 403, {"error": "access denied"}
+
+    def _power(self, body: dict):
+        cfg = self.server.config
+        if not cfg.get("enablePower", True):
+            return self._send(403, {"error": "power actions are disabled in config"})
+        action = body.get("action")
+        if action not in ("shutdown", "restart", "cancel"):
+            return self._send(400, {"error": "action must be shutdown|restart|cancel"})
+        delay = int(cfg.get("powerDelaySeconds", 10))
+        exe = "shutdown.exe" if os.name == "nt" else "shutdown"
+        if action == "cancel":
+            args = [exe, "/a"]
+        elif action == "shutdown":
+            args = [exe, "/s", "/t", str(delay)]
+        else:
+            args = [exe, "/r", "/t", str(delay)]
+        try:
+            res = subprocess.run(args, capture_output=True, text=True, timeout=10,
+                                 creationflags=CREATE_NO_WINDOW)
+        except (OSError, subprocess.SubprocessError) as e:
+            return self._send(500, {"error": f"power command failed: {e}"})
+        log(f"AUDIT POWER {action} from {self._client_ip()}: "
+            f"rc={res.returncode} {(res.stderr or '').strip()}")
+        if res.returncode != 0:
+            # e.g. 'cancel' with nothing pending (rc 1116) — report, don't crash
+            return self._send(200, {"ok": False, "action": action,
+                                    "returncode": res.returncode,
+                                    "detail": (res.stderr or res.stdout or "").strip()})
+        return self._send(200, {"ok": True, "action": action,
+                                "delaySeconds": delay if action != "cancel" else 0})
+
+
+class PulseServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that routes request-handling errors to agent.log.
+
+    socketserver's default handle_error prints a full traceback to stderr —
+    a null device under pythonw, so benign client disconnects (probe/garbage
+    connections closing mid-response) and real handler bugs are equally
+    invisible. Here: connection-level hiccups get one log line; anything
+    else gets the full traceback in agent.log (log rotation caps growth).
+    """
+
+    allow_reuse_address = False  # r22-d: Windows port-hijack guard
+
+    def server_bind(self):
+        # SO_EXCLUSIVEADDRUSE (Windows-only constant): a second process
+        # binding the same port FAILS even with SO_REUSEADDR set — the
+        # classic Windows hijack pitfall. allow_reuse_address stays False
+        # so socketserver never sets SO_REUSEADDR (the two conflict).
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        ip = client_address[0] if client_address else "?"
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError,
+                            ConnectionAbortedError, TimeoutError)):
+            log(f"connection closed early by {ip} ({type(exc).__name__})")
+        else:
+            import traceback
+            log(f"handler error from {ip}: {exc!r}\n{traceback.format_exc()}")
+
+
+def main():
+    config = load_config()
+    bind_host = config.get("bindHost", "0.0.0.0")
+    server = PulseServer((bind_host, int(config["port"])), Handler)
+    server.config = config
+    sampler = Sampler(config)
+    server.sampler = sampler
+    sampler.start()
+
+    agent_id = _load_agent_id()
+    recorder = HistoryRecorder(sampler, config, agent_id)
+    server.history = recorder
+    if recorder.enabled:
+        recorder.start()
+        atexit.register(recorder.stop)
+    else:
+        log("history: disabled by config (historyEnabled)")
+
+    def _restart_sampler():
+        # Swap the SERVER's reference, not just a local: HTTP handlers read
+        # self.server.sampler on every request, so a stale reference would
+        # keep serving the dead sampler's frozen (or None) snapshot forever —
+        # exactly what the watchdog exists to prevent. Carry the last good
+        # snapshot over so clients see <=1 tick of slightly-old data instead
+        # of errors while the fresh sampler collects.
+        new = Sampler(config)
+        old = server.sampler
+        if old is not None and old.snapshot is not None:
+            new.snapshot = old.snapshot
+        new.start()
+        server.sampler = new
+        log("sampler restarted — server.sampler now serves the fresh instance")
+
+    # The probe follows server.sampler (not the first instance), so repeated
+    # deaths are handled and every fresh instance takes over immediately.
+    watchdog = threading.Thread(
+        target=sampler_watchdog,
+        args=(lambda: server.sampler.is_alive(), _restart_sampler),
+        kwargs={"interval": SAMPLER_WATCHDOG_INTERVAL},
+        daemon=True, name="pulse-sampler-watchdog")
+    watchdog.start()
+
+    display_ip = lan_ip()
+
+    log(f"Pulse agent v1 listening on {bind_host}:{config['port']} (try http://{display_ip}:{config['port']}/health)")
+    log(f"token is in {CONFIG_PATH} — share it only with your devices")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("shutting down")
+        server.shutdown()
+
+
+def lan_ip() -> str:
+    """Best-guess primary LAN IPv4 (prefer private RFC1918 ranges over
+    Tailscale/CGNAT/virtual adapters so the logged URL is actually usable)."""
+    import socket
+    best = "127.0.0.1"
+    try:
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                if a.family != socket.AF_INET:
+                    continue
+                ip = a.address
+                if ip.startswith("127."):
+                    continue
+                if ip.startswith(("192.168.", "10.")) or ip.startswith("172."):
+                    # 172.16-31.x is private; others are not, but close enough
+                    if ip.startswith("172.") and not (
+                        16 <= int(ip.split(".")[1]) <= 31 if ip.split(".")[1].isdigit() else False
+                    ):
+                        continue
+                    best = ip
+                    if ip.startswith("192.168."):
+                        return best  # strongest signal, take it
+    except Exception:
+        pass
+    return best
+
+
+if __name__ == "__main__":
+    main()

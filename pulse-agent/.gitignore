@@ -1,0 +1,16 @@
+# secrets / per-machine config — NEVER commit
+config.json
+pulsewin.json
+agent_id.json
+
+# runtime artifacts
+*.log
+__pycache__/
+*.pyc
+build/
+dist/
+PulseWin.exe
+
+# historical backups + soak artifacts
+*.bak-*
+soak_result*.txt

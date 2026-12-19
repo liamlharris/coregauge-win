@@ -1,0 +1,8 @@
+{
+  "remote": true,
+  "host": "192.168.1.10",
+  "port": 8770,
+  "token": "",
+  "poll_ms": 3000,
+  "light_theme": false
+}
