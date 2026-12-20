@@ -3,7 +3,7 @@
 
 use std::os::windows::process::CommandExt;
 
-pub const GITHUB_REPO: &str = "jerkin-it/coregauge-win";
+pub const GITHUB_REPO: &str = "jerkin-it/pulse-win";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -190,32 +190,32 @@ mod tests {
 
     #[test]
     fn release_json_skips_draft_and_prerelease() {
-        let draft = r#"{"tag_name":"v0.7.0","draft":true,"prerelease":false,"html_url":"https://github.com/jerkin-it/coregauge-win/releases/tag/v0.7.0"}"#;
+        let draft = r#"{"tag_name":"v0.7.0","draft":true,"prerelease":false,"html_url":"https://github.com/jerkin-it/pulse-win/releases/tag/v0.7.0"}"#;
         assert_eq!(parse_release_json(draft), None);
 
-        let pre = r#"{"tag_name":"v0.7.0","draft":false,"prerelease":true,"html_url":"https://github.com/jerkin-it/coregauge-win/releases/tag/v0.7.0"}"#;
+        let pre = r#"{"tag_name":"v0.7.0","draft":false,"prerelease":true,"html_url":"https://github.com/jerkin-it/pulse-win/releases/tag/v0.7.0"}"#;
         assert_eq!(parse_release_json(pre), None);
 
-        let stable = r#"{"tag_name":"v0.6.2","draft":false,"prerelease":false,"html_url":"https://github.com/jerkin-it/coregauge-win/releases/tag/v0.6.2"}"#;
+        let stable = r#"{"tag_name":"v0.6.2","draft":false,"prerelease":false,"html_url":"https://github.com/jerkin-it/pulse-win/releases/tag/v0.6.2"}"#;
         assert_eq!(
             parse_release_json(stable),
             Some(ReleaseInfo {
                 version: "0.6.2".into(),
-                url: "https://github.com/jerkin-it/coregauge-win/releases/tag/v0.6.2".into(),
+                url: "https://github.com/jerkin-it/pulse-win/releases/tag/v0.6.2".into(),
             })
         );
     }
 
     #[test]
     fn malicious_html_url_falls_back_to_releases_latest() {
-        let fallback = "https://github.com/jerkin-it/coregauge-win/releases/latest";
+        let fallback = "https://github.com/jerkin-it/pulse-win/releases/latest";
         for bad in [
             "https://evil.example/PulseWin.exe",
-            "https://github.com/jerkin-it/coregauge-win.evil.com/releases/tag/v9.9.9",
-            "http://github.com/jerkin-it/coregauge-win/releases/tag/v0.6.2",
+            "https://github.com/jerkin-it/pulse-win.evil.com/releases/tag/v9.9.9",
+            "http://github.com/jerkin-it/pulse-win/releases/tag/v0.6.2",
             "javascript:alert(1)",
-            "https://github.com/jerkin-it/coregauge-win/releases & calc.exe",
-            "https://github.com/jerkin-it/coregauge-win/releases\"bad",
+            "https://github.com/jerkin-it/pulse-win/releases & calc.exe",
+            "https://github.com/jerkin-it/pulse-win/releases\"bad",
             "",
         ] {
             assert_eq!(validate_release_url(bad), fallback);

@@ -2,12 +2,12 @@
 
 The agent is a small Python service running on the user's Windows PC. It exposes
 live system stats and process/power control over LAN HTTP. The Pulse iPhone app
-(Mac: `<path-to-coregauge-mac>`) consumes it through a `MonitorServicing`-conforming
+(Mac: `/Users/bill/Desktop/Pulse`) consumes it through a `MonitorServicing`-conforming
 network client.
 
-- **Base URL**: `http://<windows-lan-ip>:8770` (LAN IP currently `192.0.2.10`; port from `config.json`)
+- **Base URL**: `http://<windows-lan-ip>:8770` (LAN IP currently `192.168.1.213`; port from `config.json`)
 - **Auth**: every endpoint EXCEPT `GET /health` requires header `X-Pulse-Token: <token>`.
-  Token lives in `C:\CoreGauge\agent\config.json` (generated on first run). Never commit it.
+  Token lives in `D:\PulseAgent\config.json` (generated on first run). Never commit it.
 - **Errors**: non-2xx responses carry `{"error": "<message>"}`. Codes:
   400 bad input (malformed or non-object JSON body, invalid fields, unsupported
   `Transfer-Encoding`, unparseable or ambiguous `Content-Length`), 401 unauthorized, 403 denied by policy, 404 unknown
@@ -350,6 +350,21 @@ Body: `{"action": "shutdown" | "restart" | "cancel"}`
 - Every power/kill call is audit-logged to stdout and `agent.log` **with the
   source IP**; so are 401 rejections (`AUDIT 401 unauthorized <METHOD> <path> from <ip>`)
   and refused self-kills. Log lines are prefixed `AUDIT` for easy grepping.
+
+## Relay transport
+
+Optional (`relayEnabled`, default off). Transport only — the v1 wire schema is
+unchanged. The agent dials out to `wss://<relayUrl>/agent/connect` (headers
+`X-Agent-Id` = the `agent_id.json` id, `Authorization: Bearer <agent secret>`).
+The relay sends JSON text frames `{id, method, path, headers, body}`; the agent
+replays each one against its own HTTP server over loopback and answers
+`{id, status, body}` with exactly that response. Because it is the same
+handler, `X-Pulse-Token`, the kill denylist, `enableKill` and `enablePower`
+apply unchanged (loopback requests appear in AUDIT lines as `127.0.0.1`).
+Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded. Per-request
+timeout 5 s; keepalive ping/pong 30 s; reconnect with exponential backoff
+(1 s → 60 s cap, jittered), one log line per state change. Full relay
+contract: `Shared/CoreGauge-Relay-Contract.md`.
 
 ## CPU temperature source
 

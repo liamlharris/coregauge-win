@@ -2,7 +2,7 @@ r"""Pulse agent supervisor — auto-restarts agent.py if it crashes or is killed
 
 Run THIS instead of agent.py for unattended operation:
 
-    python C:\CoreGauge\agent\supervise_agent.py
+    python D:\PulseAgent\supervise_agent.py
 
 Why: a bare `python agent.py` dies permanently on any unhandled crash until
 someone notices. This supervisor restarts it with capped exponential backoff

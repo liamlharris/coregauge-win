@@ -1,6 +1,6 @@
 @echo off
 rem Pulse Windows Agent launcher — keep this window open while using the app.
-cd /d C:\CoreGauge\agent
+cd /d D:\PulseAgent
 python agent.py
 if errorlevel 1 (
   echo.

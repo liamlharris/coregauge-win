@@ -1,40 +1,16 @@
-# Build outputs
-/target/
-bin/
-obj/
-dist/
+/target
+/dist
 build/
 
-# IDE & editor user files
-.vs/
-.vscode/
-*.user
-*.suo
-
-# Python
-__pycache__/
-*.py[cod]
-
-# Secrets, certs & signing material
-.env
-.env.*
-*.token
-*.pfx
-*.p12
-*.snk
-*.cer
-*.key
+# local dev artifacts (repo-root leftovers from the pre-unification layout) — never commit
 config.json
-coregauge.json
 pulsewin.json
 agent_id.json
-
-# Logs & temp artifacts
+relay_secret.json
 *.log
-*.log.*
+*.pyc
+__pycache__/
+PulseWin.exe
 *.bak-*
+*.orig
 soak_result*.txt
-
-# OS metadata
-.DS_Store
-Thumbs.db

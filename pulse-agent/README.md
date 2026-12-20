@@ -2,7 +2,7 @@
 
 Companion agent for **Pulse**, the iPhone app that monitors this PC (CPU/GPU temps +
 usage, RAM, disk, network, top processes with kill, restart/shutdown).
-The Mac-side app lives at `<path-to-coregauge-mac>`.
+The Mac-side app lives at `/Users/bill/Desktop/Pulse`.
 
 ## Status (2026-12-12 overnight)
 
@@ -129,7 +129,7 @@ The Mac-side app lives at `<path-to-coregauge-mac>`.
   already emits `Connection: close`, so 501-with-body can't desync.
   Battery extended to **23 checks** (the 2 smuggling proofs red against
   the pre-fix build, all green after).
-- It is **currently running** on port **8770** (`0.0.0.0`, LAN IP 192.0.2.10)
+- It is **currently running** on port **8770** (`0.0.0.0`, LAN IP 192.168.1.213)
   under a **supervisor** (`supervise_agent.py`) that auto-restarts it within
   ~1 s if it ever crashes or is killed — verified by hard-kill test 2026-12-12.
 - The agent **refuses to kill its own supervision chain** (its parent process
@@ -155,9 +155,17 @@ The Mac-side app lives at `<path-to-coregauge-mac>`.
   it automatically) and **autostarts at every logon** via
   `Startup\PulseAgent.vbs` (hidden, no admin). If it is ever stopped:
   double-click **`run_agent.bat`** (keep the window open), or
-  `cd C:\CoreGauge\agent && python agent.py`. For unattended operation prefer
-  `python C:\CoreGauge\agent\supervise_agent.py` (see its docstring for stop rules).
+  `cd D:\PulseAgent && python agent.py`. For unattended operation prefer
+  `python D:\PulseAgent\supervise_agent.py` (see its docstring for stop rules).
 - Requires: Python 3 + `psutil` (`pip install psutil`).
+
+Relay (optional, off by default): set `"relayEnabled": true` and
+`"relayUrl": "https://relay.coregauge.app"` (default) in `config.json` and
+restart. On first connect the agent registers its `agent_id.json` id with the
+relay and stores the returned secret in `relay_secret.json` (git-ignored,
+never logged). Pair a phone with `python agent.py --relay-pair` (prints a
+4-digit code, the pairing link, and a QR if `qrencode` is installed). The LAN
+service is unaffected if the relay is unreachable.
 
 ## Files
 
@@ -188,6 +196,7 @@ The Mac-side app lives at `<path-to-coregauge-mac>`.
 | `test_verb_framing.py` | Verb-framing battery (13 checks) against an isolated agent copy on :8889 with kill/power disabled — unsupported verbs (anything not GET/POST) must NEVER desync a keep-alive connection: PUT with an announced body (Content-Length / chunked / ambiguous duplicate / unparseable CL) + pipelined follow-up → exactly ONE 501 (stdlib HTML + `Connection: close`) then EOF, the pipelined bytes never parsed; arbitrary verb (FOO) identical; named sweep PUT/DELETE/PATCH/OPTIONS/TRACE/CONNECT/HEAD all 501+close+EOF; body-less PUT + pipelined GET → only the 501 answered (send_error closes unconditionally); 501 shape pinned as stdlib HTML/text-html (a switch to JSON must force a PROTOCOL.md update); zero token leak; instance healthy afterwards. NOTE: answers are frame-split via Content-Length, NOT line-scanned — a JSON-bodied answer without trailing newline glues the next status line onto one segment (a naive line scan produced false passes during red/green). `PULSE_VERB_AGENT=<path>` runs it against another agent.py (red/green-verified vs a naive do_PUT JSON-501 mutant: fails exactly the 8 framing/shape checks — desync evidence `HELLOGET` / `400 ('0')` visible in FAIL details — sanity checks stay green) |
 | `test_wire_shapes.py` | Wire-shape contract battery (26 checks) against an isolated instance (:8875, kill/power enabled): pins the EXACT response-body key sets the Swift app draft decodes — SnapshotDTO + every nested DTO (incl. nullable cpu temperature/clockSpeed, gpu object-or-null, 100-process cap + per-item ProcessDTO keys), HealthResp, kill success `{ok, killed:{pid,name}}` pinned STRICTLY, power cancel-with-nothing-pending → HTTP 200 ok:false with NO delaySeconds, idempotent second cancel, AgentErrorDTO on 404/400. Exists because the 2026-12-12 live reconcile found two real app-draft decode bugs; any agent-side field add/rename must fail here and force a draft update. Kills only self-spawned dummies; power = cancel only. `--agent <path>` (red/green-verified: extra-killed-field mutant fails exactly the strict-key check; delaySeconds-on-ok:false mutant fails exactly the two power-shape checks) |
 | `test_supervisor.py` | Supervisor regression: graceful-stop paths (fast) + crash→restart-with-backoff chain (`--restart`, ~22 s). Never touches the live agent on :8770 |
+| `test_relay.py` | Relay transport battery (15 checks) on isolated instances (:8793 + a stdlib fake relay on :8794): relayEnabled=false sends zero relay traffic and writes no secret; enabled registers once, sends X-Agent-Id + bearer, replays frames through the real handler (snapshot 200, bad/missing token 401, kill policy 403/400, kill 200 + AUDIT, unknown path 404), reconnects after the relay drops, logs state changes with no secret. `--agent <path>` runs it against another agent.py |
 
 ## Safety rules baked in
 
@@ -201,6 +210,6 @@ The Mac-side app lives at `<path-to-coregauge-mac>`.
 
 ## Tailscale (optional, future)
 
-If your phone is a Tailscale peer, and the agent also binds the Tailscale
+Your iPhone is already a Tailscale peer, and the agent also binds the Tailscale
 IP — so once the firewall rule exists, connecting from the phone over Tailscale
 (outside the LAN) may work without extra setup. Not tested; ask the agent.

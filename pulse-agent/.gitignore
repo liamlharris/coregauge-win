@@ -2,6 +2,7 @@
 config.json
 pulsewin.json
 agent_id.json
+relay_secret.json
 
 # runtime artifacts
 *.log

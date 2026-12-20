@@ -162,13 +162,13 @@ mod tests {
 
     #[test]
     fn roundtrip_and_mismatch() {
-        let uri = pair_uri("192.0.2.10", 8770, "abc+123=/xyz", "Example PC");
+        let uri = pair_uri("192.168.1.213", 8770, "abc+123=/xyz", "Liam PC");
         assert!(uri.starts_with("coregauge://pair?v=1&"));
         let parsed = parse_pair_uri(&uri).unwrap();
-        assert_eq!(parsed.host, "192.0.2.10");
+        assert_eq!(parsed.host, "192.168.1.213");
         assert_eq!(parsed.port, 8770);
         assert_eq!(parsed.token, "abc+123=/xyz");
-        assert_eq!(parsed.name, "Example PC");
+        assert_eq!(parsed.name, "Liam PC");
         assert_eq!(parsed.code.len(), 4);
         let bad = uri.replace(&format!("code={}", parsed.code), "code=0000");
         if parsed.code != "0000" {
