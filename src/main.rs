@@ -401,7 +401,10 @@ fn main() {
         ui.on_save_setup(move || {
             let Some(ui) = ui_w.upgrade() else { return };
             let host = ui.get_cfg_host().to_string();
-            let port: u16 = ui.get_cfg_port().to_string().trim().parse().unwrap_or(8770);
+            let Some(port) = ui.get_cfg_port().to_string().trim().parse::<u16>().ok().filter(|&p| p > 0) else {
+                ui.set_setup_msg("Invalid port (1\u{2013}65535).".into());
+                return;
+            };
             let token_typed = ui.get_cfg_token().to_string();
             let poll_ms: u64 = ui.get_cfg_interval().to_string().trim().parse().unwrap_or(3000);
             let want_autostart = ui.get_cfg_start_with_windows();
@@ -537,8 +540,13 @@ fn main() {
                     ui.set_cfg_token("".into());
                     ui.set_pair_input("".into());
                     ui.set_pair_match_code("".into());
-                    if !s.token.is_empty() {
-                        let host = if s.remote { s.host.clone() } else { lan_ip() };
+                    let host = if s.remote { s.host.clone() } else { lan_ip() };
+                    if host.is_empty() {
+                        ui.set_pair_uri("".into());
+                        ui.set_pair_code("".into());
+                        ui.set_pair_qr(slint::Image::default());
+                        ui.set_setup_msg("No LAN address \u{2014} connect to a network to pair a device.".into());
+                    } else if !s.token.is_empty() {
                         let pc = ui.get_pc_name().to_string();
                         let uri = pairing::pair_uri(&host, s.port, &s.token, &pc);
                         let code = pairing::pair_code(&host, s.port, &s.token);
@@ -550,6 +558,7 @@ fn main() {
                     } else {
                         ui.set_pair_uri("".into());
                         ui.set_pair_code("".into());
+                        ui.set_pair_qr(slint::Image::default());
                     }
                 }
                 ui.set_show_setup(show);
@@ -2085,7 +2094,6 @@ mod tests {
                 cpu_usage: Some(1.0),
                 memory_mb: Some(10.0),
                 gpu_util_percent: None,
-                gpu_memory_mb: None,
                 is_system: Some(false),
             }],
         };

@@ -385,6 +385,11 @@ export component AppWindow inherits Window {
 
     // ================= main layout =================
     VerticalLayout {
+        // explicit geometry: root no longer sizes itself from this layout (no side-pad binding loop)
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
         padding-left: root.side-pad;
         padding-right: root.side-pad;
         padding-top: 16px;

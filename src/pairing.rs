@@ -105,7 +105,7 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairInfo, &'static str> {
         let dv = url_decode(v);
         match k {
             "host" => host = dv,
-            "port" => port = dv.parse::<u16>().ok(),
+            "port" => port = dv.parse::<u16>().ok().filter(|&p| p > 0),
             "token" => token = dv,
             "code" => code_in = dv,
             "name" => name = dv,
@@ -195,5 +195,10 @@ mod tests {
         let bad = format!("{:04}", (good.parse::<u32>().unwrap() + 1) % 10000);
         let lan = format!("coregauge://pair?token=t&code={bad}&host=1.2.3.4&port=8770");
         assert!(parse_pair_uri(&lan).is_err());
+    }
+
+    #[test]
+    fn rejects_port_zero() {
+        assert!(parse_pair_uri("coregauge://pair?host=h&port=0&token=t").is_err());
     }
 }

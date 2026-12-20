@@ -82,8 +82,6 @@ pub struct Process {
     #[serde(rename = "memoryMB")]
     pub memory_mb: Option<f64>,
     pub gpu_util_percent: Option<f64>,
-    #[serde(rename = "gpuMemoryMB")]
-    pub gpu_memory_mb: Option<f64>,
     pub is_system: Option<bool>,
 }
 
@@ -158,7 +156,10 @@ impl AgentClient {
             .header("X-Pulse-Token", &self.token)
             .header("Content-Type", "application/json")
             .send(body)
-            .map_err(|e| friendly(&e))?;
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(404) => "process already exited".to_string(),
+                e => friendly(&e),
+            })?;
         resp.body_mut()
             .read_to_string()
             .map_err(|e| e.to_string())
