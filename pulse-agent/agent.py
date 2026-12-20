@@ -2311,6 +2311,12 @@ class Handler(BaseHTTPRequestHandler):
                         # healthy once it has stalled.
                         "stale": rec.is_stale(),
                     }
+            relay = getattr(self.server, "relay", None)
+            if relay is not None:
+                # Additive relay advertisement (PROTOCOL.md): the key is
+                # present only when relayEnabled — its absence is the
+                # client's cue that relay is off.
+                payload["relay"] = {"connected": relay.is_connected()}
             return self._send(200, payload)
         if not self._authorized():
             return self._reject_unauthorized()
@@ -2685,6 +2691,9 @@ class RelayClient(threading.Thread):
             except OSError:
                 pass
 
+    def is_connected(self):
+        return self._sock is not None
+
     def _handshake(self, secret):
         u = urlparse(self.base)
         tls = u.scheme == "https"
@@ -2893,6 +2902,7 @@ def main(argv=None):
             f"agent secret: {'present' if _relay_secret() else 'absent (will register on first connect)'}")
         log("relay: to pair a phone run:  python agent.py --relay-pair")
         relay = RelayClient(config, agent_id)
+        server.relay = relay  # /health advertises relay state via this
         relay.start()
     try:
         server.serve_forever()
