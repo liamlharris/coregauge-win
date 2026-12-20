@@ -133,6 +133,10 @@ def main() -> None:
         print(f"rule '{rule_name(port)}': {'present' if present else 'MISSING'}")
         sys.exit(0 if present else 1)
 
+    if any(a.startswith("--relay-") for a in argv):
+        agent.main()  # one-shot relay CLI (--relay-pair/-devices/-revoke): no firewall prompt or serve banner
+        return
+
     ensure_firewall(port)
 
     ip = "this machine"
@@ -141,7 +145,7 @@ def main() -> None:
     except Exception:
         pass
     print("=" * 64)
-    print(f"  Pulse agent running — pair the Pulse app with:")
+    print(f"  CoreGauge agent running — pair the CoreGauge app with:")
     print(f"      http://{ip}:{port}/health")
     print(f"  The connection token is in config.json next to this program.")
     print(f"  Keep this window open while you use the app.")

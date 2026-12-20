@@ -70,20 +70,22 @@ try:
     check("fresh log again after second rotation",
           "second-rotation" in now3 and "post-rotation" not in now3)
 
-    # 4. rotation failure (backup file undeletable — e.g. read-only or locked
-    #    by a viewer) must never raise, and logging must keep working.
-    with open(logp, "a", encoding="utf-8") as f:
-        f.write("z" * (agent.LOG_MAX_BYTES + 10) + "\n")
-    os.chmod(bakp, 0o444)  # Windows: read-only -> os.remove raises PermissionError
-    agent.log("while-backup-locked")  # must not raise
-    check("locked backup: rotation failure swallowed (no raise)", True)
-    with open(logp, encoding="utf-8") as f:
-        check("locked backup: logging still appends",
-              "while-backup-locked" in f.read())
-    with open(bakp, encoding="utf-8") as f:
-        check("locked backup: original backup left intact",
-              "post-rotation" in f.read())
-    os.chmod(bakp, 0o644)  # undo read-only so teardown can delete it
+    # chmod 0o444 only blocks os.remove on Windows; POSIX deletion is governed by the dir.
+    if os.name == "nt":
+        # 4. rotation failure (backup file undeletable — e.g. read-only or locked
+        #    by a viewer) must never raise, and logging must keep working.
+        with open(logp, "a", encoding="utf-8") as f:
+            f.write("z" * (agent.LOG_MAX_BYTES + 10) + "\n")
+        os.chmod(bakp, 0o444)  # Windows: read-only -> os.remove raises PermissionError
+        agent.log("while-backup-locked")  # must not raise
+        check("locked backup: rotation failure swallowed (no raise)", True)
+        with open(logp, encoding="utf-8") as f:
+            check("locked backup: logging still appends",
+                  "while-backup-locked" in f.read())
+        with open(bakp, encoding="utf-8") as f:
+            check("locked backup: original backup left intact",
+                  "post-rotation" in f.read())
+        os.chmod(bakp, 0o644)  # undo read-only so teardown can delete it
 
     # 5. unwritable LOG_PATH (a directory sits where the log should be) ->
     #    log() never raises; the agent must keep running without logging.
