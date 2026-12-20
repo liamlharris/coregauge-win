@@ -87,6 +87,17 @@ pub struct Process {
     pub is_system: Option<bool>,
 }
 
+/// GET /health body. `relay` is absent on agents without a relay client.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Health {
+    pub relay: Option<Relay>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Relay {
+    pub connected: bool,
+}
+
 pub struct AgentClient {
     agent: ureq::Agent,
     base: String,
@@ -117,6 +128,12 @@ impl AgentClient {
         resp.body_mut()
             .read_to_string()
             .map_err(|e| e.to_string())
+    }
+
+    /// Relay link state from /health: None = agent has no relay (pill hidden).
+    pub fn relay_connected(&self) -> Option<bool> {
+        let h: Health = serde_json::from_str(&self.health().ok()?).ok()?;
+        h.relay.map(|r| r.connected)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, String> {
@@ -177,4 +194,18 @@ fn friendly(e: &ureq::Error) -> String {
         return "agent timed out".into();
     }
     s
+}
+#[cfg(test)]
+mod tests {
+    use super::Health;
+
+    #[test]
+    fn health_relay_optional() {
+        let h: Health = serde_json::from_str(r#"{"ok":true,"version":1,"pcName":"x"}"#).unwrap();
+        assert!(h.relay.is_none());
+        let h: Health =
+            serde_json::from_str(r#"{"ok":true,"version":1,"pcName":"x","relay":{"connected":true}}"#)
+                .unwrap();
+        assert_eq!(h.relay.map(|r| r.connected), Some(true));
+    }
 }

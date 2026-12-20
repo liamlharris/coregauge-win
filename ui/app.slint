@@ -297,6 +297,9 @@ export component AppWindow inherits Window {
     in property <bool> connected: false;
     in property <color> conn-color: root.connected ? root.pal-success : root.pal-danger;
     in property <string> pc-name: "";
+    // "" hides the relay pill (agent offline or no relay).
+    in property <string> relay-text: "";
+    in property <bool> relay-on: false;
     in property <string> agent-url: "";
 
     in property <string> cpu-value: "—";
@@ -423,6 +426,13 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                             }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        TempPill {
+                            text: root.relay-text;
+                            pill-color: root.relay-on ? root.pal-success : root.pal-warn;
                         }
                     }
                 }

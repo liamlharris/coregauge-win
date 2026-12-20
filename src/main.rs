@@ -76,6 +76,8 @@ struct Shared {
     /// ~100 process entries every tick (allocation churn grew the heap).
     latest: Option<Arc<Snapshot>>,
     connected: bool,
+    /// Agent's relay link from /health; None = no relay or agent offline.
+    relay: Option<bool>,
     last_error: String,
     /// One-shot message for the setup dialog (set from poller/test thread).
     notice: Option<String>,
@@ -349,8 +351,10 @@ fn main() {
                 }
                 let result = client.as_ref().unwrap().snapshot();
                 last_ok = result.is_ok();
+                let relay = if last_ok { client.as_ref().unwrap().relay_connected() } else { None };
                 {
                     let mut sh = shared.lock().unwrap();
+                    sh.relay = relay;
                     match result {
                         Ok(snap) => {
                             sh.latest = Some(Arc::new(snap));
@@ -922,6 +926,15 @@ fn main() {
             set_str_if_changed!(ui, get_phone_host, set_phone_host, phone_host);
             set_str_if_changed!(ui, get_phone_port, set_phone_port, phone_port);
 
+            let relay_text = match sh.relay {
+                Some(true) => "Relay on",
+                Some(false) => "Relay off",
+                None => "",
+            };
+            set_str_if_changed!(ui, get_relay_text, set_relay_text, relay_text);
+            if ui.get_relay_on() != (sh.relay == Some(true)) {
+                ui.set_relay_on(sh.relay == Some(true));
+            }
             if !sh.connected {
                 set_str_if_changed!(ui, get_conn_state, set_conn_state, "PC offline");
                 if ui.get_connected() {
