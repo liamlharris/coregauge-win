@@ -7,10 +7,10 @@ and PC power controls — everything is served by the Pulse agent on the PC.
 ## Install (2 minutes)
 
 1. Unzip anywhere on the PC (e.g. `C:\Pulse\PulseWin\`).
-2. Place `PulseWin.exe` **in the same folder as the Pulse agent** (next to the
+2. Place `CoreGauge.exe` **in the same folder as the Pulse agent** (next to the
    agent's `config.json`) — or anywhere on a machine that can reach the agent
    over the LAN.
-3. Double-click `PulseWin.exe`. It finds the agent automatically:
+3. Double-click `CoreGauge.exe`. It finds the agent automatically:
 
    | Priority | Location |
    |---|---|

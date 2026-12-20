@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  Build PulseWin (release) and stage the unified 2-in-1 Windows Host+Client
-  package (PulseWin.exe + pulse-agent/ runtime + optional PulseAgent.exe +
+  Build CoreGauge (release) and stage the unified 2-in-1 Windows Host+Client
+  package (CoreGauge.exe + pulse-agent/ runtime + optional PulseAgent.exe +
   client README + example override config), zipped for distribution.
   Pass -ClientOnly to omit the local host runtime for remote-only PCs.
 
@@ -19,9 +19,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root  = Split-Path $PSScriptRoot -Parent
 $dist  = if ($OutDir) { $OutDir } else { Join-Path $root 'dist' }
-$stage = Join-Path $dist 'PulseWin-client'
-$zip   = Join-Path $dist 'PulseWin-client.zip'
-$exe   = Join-Path $root 'target\release\PulseWin.exe'
+$stage = Join-Path $dist 'CoreGauge-client'
+$zip   = Join-Path $dist 'CoreGauge-client.zip'
+$exe   = Join-Path $root 'target\release\CoreGauge.exe'
 
 if (-not $SkipBuild) {
     Write-Host '== cargo build --release =='
