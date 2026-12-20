@@ -323,10 +323,13 @@ fn main() {
         std::thread::spawn(move || {
             let mut client: Option<AgentClient> = None;
             let mut key = (String::new(), 0u16, String::new());
+            let mut last_ok = false;
             loop {
                 let (host, port, token, poll_ms) = {
                     let mut s = settings.lock().unwrap();
-                    if !s.remote && s.token.is_empty() {
+                    // Local mode: re-read the agent config whenever we are not
+                    // connected, so a regenerated agent token is picked up (no 401 loop).
+                    if !s.remote && (s.token.is_empty() || !last_ok) {
                         let (lport, ltoken) = local_conn_defaults();
                         if !ltoken.is_empty() {
                             s.port = lport;
@@ -345,6 +348,7 @@ fn main() {
                     key = (host, port, token);
                 }
                 let result = client.as_ref().unwrap().snapshot();
+                last_ok = result.is_ok();
                 {
                     let mut sh = shared.lock().unwrap();
                     match result {
@@ -1355,12 +1359,21 @@ fn s_snapshot(settings: &Arc<Mutex<Settings>>) -> Settings {
 }
 
 fn persist_settings(s: &Settings) -> Result<(), String> {
-    let json = serde_json::json!({
-        "host": s.host, "port": s.port, "token": s.token, "poll_ms": s.poll_ms,
+    std::fs::write(settings_path(), settings_json(s).to_string()).map_err(|e| e.to_string())
+}
+
+fn settings_json(s: &Settings) -> serde_json::Value {
+    let mut json = serde_json::json!({
+        "host": s.host, "poll_ms": s.poll_ms,
         "start_with_windows": s.start_with_windows, "light_theme": s.light_theme,
         "remote": s.remote, "last_update_check": s.last_update_check,
     });
-    std::fs::write(settings_path(), json.to_string()).map_err(|e| e.to_string())
+    // Local mode takes port/token from the agent's config.json; never pin a copy.
+    if s.remote {
+        json["port"] = s.port.into();
+        json["token"] = s.token.clone().into();
+    }
+    json
 }
 
 fn check_update_cli() {
@@ -1528,9 +1541,11 @@ fn apply_conn_fields(out: &mut Settings, v: &serde_json::Value) {
     }
 }
 
-/// Auto-discover agent connection: own pulsewin.json wins first and stops;
-/// else take the first parseable agent config.json in priority order (exe dir,
-/// pulse-agent/config.json, ../PulseAgent/config.json, %LOCALAPPDATA%\PulseAgent\config.json).
+/// Auto-discover agent connection: own coregauge.json/pulsewin.json supplies UI
+/// prefs and (remote mode only) the connection; in local mode port/token/flags
+/// always come from the first parseable agent config.json in priority order
+/// (exe dir, pulse-agent/config.json, ../PulseAgent/config.json,
+/// %LOCALAPPDATA%\PulseAgent\config.json).
 fn discover_settings_from(
     exe_dir: Option<&std::path::Path>,
     local_app_data: Option<&str>,
@@ -1559,7 +1574,10 @@ fn discover_settings_from(
         if let Some(ts) = v.get("last_update_check").and_then(|x| x.as_u64()) {
             out.last_update_check = Some(ts);
         }
-    } else {
+    }
+    // Local mode: the agent's config.json is authoritative, so a stale token in
+    // our own settings file can never cause a 401.
+    if !out.remote {
         let candidates = agent_config_candidates(exe_dir, local_app_data);
         if let Some(v) = read_first_json_object(&candidates) {
             apply_conn_fields(&mut out, &v);
@@ -1976,6 +1994,54 @@ mod tests {
         assert_eq!(s.port, 8801);
         assert_eq!(s.token, "pa-tok");
         assert!(!s.enable_power);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_mode_agent_token_beats_stale_settings_token() {
+        let root = make_temp_dir("local_stale");
+        let exe_dir = root.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(
+            exe_dir.join("coregauge.json"),
+            r#"{"remote":false,"port":9001,"token":"stale-tok","light_theme":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            exe_dir.join("config.json"),
+            r#"{"port":8771,"token":"new-tok","enableKill":false,"enablePower":false}"#,
+        )
+        .unwrap();
+        let s = discover_settings_from(Some(&exe_dir), None);
+        assert!(!s.remote);
+        assert_eq!(s.host, "127.0.0.1");
+        assert_eq!(s.port, 8771);
+        assert_eq!(s.token, "new-tok");
+        assert!(!s.enable_kill && !s.enable_power);
+        assert!(s.light_theme);
+        let j = settings_json(&s);
+        assert!(j.get("token").is_none() && j.get("port").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_mode_keeps_own_token() {
+        let root = make_temp_dir("remote_tok");
+        let exe_dir = root.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(
+            exe_dir.join("coregauge.json"),
+            r#"{"remote":true,"host":"10.0.0.7","port":9002,"token":"remote-tok"}"#,
+        )
+        .unwrap();
+        std::fs::write(exe_dir.join("config.json"), r#"{"port":8770,"token":"agent-tok"}"#)
+            .unwrap();
+        let s = discover_settings_from(Some(&exe_dir), None);
+        assert_eq!(s.token, "remote-tok");
+        assert_eq!(s.port, 9002);
+        let j = settings_json(&s);
+        assert_eq!(j["token"], "remote-tok");
+        assert_eq!(j["port"], 9002);
         let _ = std::fs::remove_dir_all(&root);
     }
 
