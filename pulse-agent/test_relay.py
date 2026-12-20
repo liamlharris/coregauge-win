@@ -21,7 +21,9 @@ def start_agent(agent_src, port, token, *, prefix="pulse_relay_", config=None, w
     dst = os.path.join(tmp, "agent.py")
     shutil.copyfile(agent_src, dst)
     cfg = {"port": port, "token": token, "enableKill": False, "enablePower": False,
-           "sampleIntervalSeconds": 0.5}
+           "sampleIntervalSeconds": 0.5,
+           "relayEnabled": False}  # explicit: prod default is ON — tests must
+                                   # never ride the real relay by accident
     if config:
         cfg.update(config)
     with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:

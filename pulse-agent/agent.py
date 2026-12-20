@@ -68,7 +68,8 @@ DEFAULT_CONFIG = {
                                 # closed): snapshot refreshed lazily
     "historyEnabled": True,       # 15 s /history recording (PROTOCOL.md)
     "historyRetentionHours": 48,  # clamped 1..168 by NUMERIC_CONFIG
-    "relayEnabled": False,         # outbound WSS to the relay; off = zero relay traffic
+    "relayEnabled": True,          # outbound WSS to the relay; on by default — premium
+                                   # gating is enforced server-side
     "relayUrl": "https://relay.coregauge.app",
     "bindHost": "0.0.0.0",        # interface to bind (0.0.0.0 or 127.0.0.1)
 }
@@ -2819,7 +2820,8 @@ def relay_pair(config):
     q = lambda v: quote(str(v), safe="")  # noqa: E731
     url = (f"coregauge://pair?relay={q(config['relayUrl'])}&agentId={q(aid)}"
            f"&deviceToken={q(j['deviceToken'])}&token={q(config['token'])}"
-           f"&name={q(socket.gethostname())}&code={pin}")
+           f"&name={q(socket.gethostname())}&code={pin}"
+           f"&host={q(lan_ip())}&port={q(config['port'])}")
     qr = shutil.which("qrencode")
     if qr:
         subprocess.run([qr, "-t", "ANSIUTF8", url], check=False,
