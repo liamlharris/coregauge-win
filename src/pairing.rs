@@ -97,6 +97,7 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairInfo, &'static str> {
     let mut token = String::new();
     let mut code_in = String::new();
     let mut name = String::new();
+    let (mut relay, mut device_token) = (false, false);
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
@@ -108,6 +109,8 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairInfo, &'static str> {
             "token" => token = dv,
             "code" => code_in = dv,
             "name" => name = dv,
+            "relay" => relay = !dv.is_empty(),
+            "deviceToken" => device_token = !dv.is_empty(),
             _ => {}
         }
     }
@@ -115,15 +118,21 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairInfo, &'static str> {
     if host.is_empty() || token.is_empty() {
         return Err("Missing host or token");
     }
-    let expected = pair_code(&host, port, &token);
-    if !code_in.is_empty() && code_in != expected {
-        return Err("4-digit code mismatch — verify pairing link");
-    }
+    // Agent --relay-pair links carry a random PIN in code=, not the LAN hash.
+    let code = if relay && device_token {
+        code_in
+    } else {
+        let expected = pair_code(&host, port, &token);
+        if !code_in.is_empty() && code_in != expected {
+            return Err("4-digit code mismatch — verify pairing link");
+        }
+        expected
+    };
     Ok(PairInfo {
         host,
         port,
         token,
-        code: expected,
+        code,
         name,
     })
 }
@@ -174,5 +183,17 @@ mod tests {
         if parsed.code != "0000" {
             assert!(parse_pair_uri(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn relay_link_skips_hash() {
+        let uri = "coregauge://pair?relay=https%3A%2F%2Fr&agentId=a&deviceToken=d&token=t&code=1234&host=1.2.3.4&port=8770";
+        let p = parse_pair_uri(uri).unwrap();
+        assert_eq!(p.host, "1.2.3.4");
+        assert_eq!(p.code, "1234");
+        let good = pair_code("1.2.3.4", 8770, "t");
+        let bad = format!("{:04}", (good.parse::<u32>().unwrap() + 1) % 10000);
+        let lan = format!("coregauge://pair?token=t&code={bad}&host=1.2.3.4&port=8770");
+        assert!(parse_pair_uri(&lan).is_err());
     }
 }
