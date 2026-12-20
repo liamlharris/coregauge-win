@@ -2846,13 +2846,11 @@ def relay_pair(config):
     """--relay-pair: mint a deviceToken, print the 4-digit code + pairing link/QR.
     Printed to the terminal only — never written to agent.log. Link params are
     documented in AUTHENTICATION.md (repo root)."""
-    secret = _relay_secret()
-    if secret is None:
-        print("No relay secret yet: run the agent once with relayEnabled=true.")
+    auth = _relay_auth()
+    if auth is None:
         return 1
-    aid = _load_agent_id()
-    code, j = _relay_http(config["relayUrl"], "POST", "/agent/device-tokens",
-                          {"X-Agent-Id": aid, "Authorization": f"Bearer {secret}"},
+    aid = auth["X-Agent-Id"]
+    code, j = _relay_http(config["relayUrl"], "POST", "/agent/device-tokens", auth,
                           {"label": "iPhone"})
     if code != 201:
         print(f"relay refused the pairing token (HTTP {code}): {j.get('error', '')}")
@@ -2871,6 +2869,58 @@ def relay_pair(config):
     print(f"\n  Match this 4-digit code on your iPhone:   {pin}\n"
           f"\n  Pairing link (a secret — do not share or paste into logs):\n  {url}\n"
           + ("" if qr else "\n  (install `qrencode` to print a QR code here)\n"))
+    tid = j.get("deviceTokenId")
+    print(f"  Device token id: {tid}")
+    try:
+        input("  Press Enter when paired, Ctrl-C to cancel and revoke... ")
+    except KeyboardInterrupt:
+        print()
+        return relay_revoke(config, tid)
+    except EOFError:
+        pass  # no stdin (scripted run): keep the token; revoke later with --relay-revoke
+    return 0
+
+
+def _relay_auth():
+    """-> agent-auth headers for the relay, or None (message printed)."""
+    secret = _relay_secret()
+    if secret is None:
+        print("No relay secret yet: run the agent once with relayEnabled=true.")
+        return None
+    return {"X-Agent-Id": _load_agent_id(), "Authorization": f"Bearer {secret}"}
+
+
+def relay_devices(config):
+    """--relay-devices: list this agent's paired device tokens."""
+    auth = _relay_auth()
+    if auth is None:
+        return 1
+    code, j = _relay_http(config["relayUrl"], "GET", "/agent/device-tokens", auth)
+    if code != 200 or not isinstance(j, list):
+        print(f"relay refused the device list (HTTP {code}): "
+              f"{j.get('error', '') if isinstance(j, dict) else ''}")
+        return 1
+    fmt = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "never"  # noqa: E731
+    print(f"{'id':>6}  {'label':<16} {'created':<16}  {'last used':<16}  status")
+    for t in j:
+        print(f"{t.get('id', ''):>6}  {str(t.get('label', ''))[:16]:<16} "
+              f"{fmt(t.get('createdAt')):<16}  {fmt(t.get('lastUsedAt')):<16}  "
+              f"{'revoked' if t.get('revoked') else 'active'}")
+    if not j:
+        print("  (no device tokens)")
+    return 0
+
+
+def relay_revoke(config, tid):
+    """--relay-revoke <id> (and Ctrl-C during --relay-pair): revoke one device token."""
+    auth = _relay_auth()
+    if auth is None:
+        return 1
+    code, j = _relay_http(config["relayUrl"], "DELETE", f"/agent/device-tokens/{int(tid)}", auth)
+    if code != 200:
+        print(f"relay refused the revoke of device token {tid} (HTTP {code}): {j.get('error', '')}")
+        return 1
+    print(f"Device token {tid} revoked.")
     return 0
 
 
@@ -2879,10 +2929,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Pulse Windows Agent")
     ap.add_argument("--relay-pair", action="store_true",
                     help="print a relay pairing code + link/QR for the phone and exit")
+    ap.add_argument("--relay-devices", action="store_true",
+                    help="list the phones paired through the relay (device tokens) and exit")
+    ap.add_argument("--relay-revoke", type=int, metavar="ID",
+                    help="revoke the relay device token with this id and exit")
     args = ap.parse_args(argv)
     config = load_config()
     if args.relay_pair:
         return relay_pair(config)
+    if args.relay_devices:
+        return relay_devices(config)
+    if args.relay_revoke is not None:
+        return relay_revoke(config, args.relay_revoke)
     bind_host = config.get("bindHost", "0.0.0.0")
     server = PulseServer((bind_host, int(config["port"])), Handler)
     server.config = config
