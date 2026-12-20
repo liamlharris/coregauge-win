@@ -159,13 +159,14 @@ The Mac-side app lives at `/Users/bill/Desktop/Pulse`.
   `python D:\PulseAgent\supervise_agent.py` (see its docstring for stop rules).
 - Requires: Python 3 + `psutil` (`pip install psutil`).
 
-Relay (optional, off by default): set `"relayEnabled": true` and
-`"relayUrl": "https://relay.coregauge.app"` (default) in `config.json` and
-restart. On first connect the agent registers its `agent_id.json` id with the
+Relay (on by default): `"relayEnabled": true` and
+`"relayUrl": "https://relay.coregauge.app"` (defaults) in `config.json`; set
+`"relayEnabled": false` and restart to disable. On first connect the agent registers its `agent_id.json` id with the
 relay and stores the returned secret in `relay_secret.json` (git-ignored,
 never logged). Pair a phone with `python agent.py --relay-pair` (prints a
 4-digit code, the pairing link, and a QR if `qrencode` is installed). The LAN
-service is unaffected if the relay is unreachable.
+service is unaffected if the relay is unreachable. Full auth story:
+[AUTHENTICATION.md](../AUTHENTICATION.md).
 
 ## Files
 

@@ -23,7 +23,7 @@ Unified Windows Host + Client package combining the [CoreGauge monitoring agent]
 ## Features
 
 - Live stat cards: CPU (usage/temp/clock/cores), GPU (usage/temp/VRAM), memory, disk R/W, network throughput, uptime + OS.
-- **Remote access via relay (bundled agent)** — `relayEnabled` / `relayUrl` in the agent's `config.json` (default off = zero relay traffic) keep an outbound WSS connection to `relay.coregauge.app` so CoreGauge clients can reach this PC from anywhere without port-forwarding; pairing and details in [pulse-agent/README.md](pulse-agent/README.md).
+- **Remote access via relay (bundled agent)** — `relayEnabled` / `relayUrl` in the agent's `config.json` (default on) keep an outbound WSS connection to `relay.coregauge.app` so CoreGauge clients can reach this PC from anywhere without port-forwarding; pairing and details in [pulse-agent/README.md](pulse-agent/README.md).
 - Top processes by CPU with a red **×** kill button — confirm dialog first; the agent enforces the real denylist (system processes, pid ≤ 4, the agent itself, its supervision chain). Protected processes never show a kill button.
 - Power menu (shut down / restart / cancel pending) with a confirmation step; hidden entirely when the agent config disables power (`enablePower: false`).
 - Kill/power controls are hidden when the agent config disables them (`enableKill` / `enablePower`).
