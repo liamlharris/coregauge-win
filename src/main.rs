@@ -778,10 +778,7 @@ fn main() {
             let settings = settings.clone();
             let shared = shared.clone();
             std::thread::spawn(move || {
-                let status = match update::check_for_update() {
-                    Some(info) => update::UpdateStatus::Available(info),
-                    None => update::UpdateStatus::Unavailable,
-                };
+                let status = update::check_update_status();
                 apply_update_result(&ui_w, &settings, &shared, status, true);
             });
         }
@@ -1408,7 +1405,7 @@ fn apply_update_result(
     let _ = slint::invoke_from_event_loop(move || {
         let snap = {
             let mut s = settings.lock().unwrap();
-            s.last_update_check = Some(now);
+            s.last_update_check = update::recorded_check_time(s.last_update_check, &res, now);
             s.clone()
         };
         let _ = persist_settings(&snap);

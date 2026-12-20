@@ -129,10 +129,11 @@ pub fn check_update_status() -> UpdateStatus {
     }
 }
 
-pub fn check_for_update() -> Option<ReleaseInfo> {
-    match check_update_status() {
-        UpdateStatus::Available(info) => Some(info),
-        UpdateStatus::UpToDate | UpdateStatus::Unavailable => None,
+/// Only a real answer from GitHub counts as a check; offline/errors retry next launch.
+pub fn recorded_check_time(last: Option<u64>, status: &UpdateStatus, now: u64) -> Option<u64> {
+    match status {
+        UpdateStatus::Available(_) | UpdateStatus::UpToDate => Some(now),
+        UpdateStatus::Unavailable => last,
     }
 }
 
@@ -229,6 +230,15 @@ mod tests {
                 url: fallback.into(),
             })
         );
+    }
+
+    #[test]
+    fn update_check_records_only_real_outcomes() {
+        let info = ReleaseInfo { version: "9.9.9".into(), url: default_release_url() };
+        assert_eq!(recorded_check_time(Some(5), &UpdateStatus::Unavailable, 100), Some(5));
+        assert_eq!(recorded_check_time(None, &UpdateStatus::Unavailable, 100), None);
+        assert_eq!(recorded_check_time(Some(5), &UpdateStatus::UpToDate, 100), Some(100));
+        assert_eq!(recorded_check_time(None, &UpdateStatus::Available(info), 100), Some(100));
     }
 
     #[test]
