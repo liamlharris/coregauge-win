@@ -5,9 +5,9 @@ live system stats and process/power control over LAN HTTP. The Pulse iPhone app
 (Mac: `/Users/bill/Desktop/Pulse`) consumes it through a `MonitorServicing`-conforming
 network client.
 
-- **Base URL**: `http://<windows-lan-ip>:8770` (LAN IP currently `192.168.1.213`; port from `config.json`)
+- **Base URL**: `http://<windows-lan-ip>:8770` (port from `config.json`)
 - **Auth**: every endpoint EXCEPT `GET /health` requires header `X-Pulse-Token: <token>`.
-  Token lives in `D:\PulseAgent\config.json` (generated on first run). Never commit it.
+  Token lives in `config.json` next to the agent (generated on first run). Never commit it.
 - **Errors**: non-2xx responses carry `{"error": "<message>"}`. Codes:
   400 bad input (malformed or non-object JSON body, invalid fields, unsupported
   `Transfer-Encoding`, unparseable or ambiguous `Content-Length`), 401 unauthorized, 403 denied by policy, 404 unknown

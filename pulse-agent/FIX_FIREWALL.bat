@@ -24,6 +24,7 @@ if errorlevel 1 (
 )
 
 echo [1/2] Adding firewall rule for the Pulse agent...
+netsh advfirewall firewall delete rule name="Pulse Agent (8770)" >nul 2>&1
 netsh advfirewall firewall add rule name="Pulse Agent (8770)" dir=in action=allow protocol=TCP localport=8770
 
 echo [2/2] Registering the logon task (PulseAgentSupervisor, optional)...
@@ -38,7 +39,7 @@ if not defined PYW (
   echo      The agent will still run if you start it manually.
   goto :done_task
 )
-schtasks /Create /F /TN "PulseAgentSupervisor" /SC ONLOGON /TR "\"%PYW%\" \"D:\PulseAgent\supervise_agent.py\"" >nul 2>&1
+schtasks /Create /F /TN "PulseAgentSupervisor" /SC ONLOGON /TR "\"%PYW%\" \"%~dp0supervise_agent.py\"" >nul 2>&1
 if errorlevel 1 (
   echo   !! Task registration failed - the agent will NOT auto-start at logon.
 ) else (
@@ -53,13 +54,13 @@ if errorlevel 1 (
   if defined PYW (
     echo.
     echo The agent is not running - starting the supervisor now...
-    start "" "%PYW%" "D:\PulseAgent\supervise_agent.py"
+    start "" "%PYW%" "%~dp0supervise_agent.py"
   )
 )
 
 echo.
 echo Done! Devices on your LAN can now reach:
-echo   http://192.168.1.213:8770/health
-echo (IP may change if your router reassigns it - check with ipconfig)
+echo   http://YOUR-PC-IP:8770/health
+echo (find YOUR-PC-IP with ipconfig: the IPv4 Address line)
 echo.
 pause

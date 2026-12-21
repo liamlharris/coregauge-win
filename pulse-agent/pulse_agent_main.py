@@ -25,6 +25,10 @@ import time
 import agent  # bundled with the exe; module-level code is side-effect free
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+# Absolute path: add_rule runs elevated. Its output is decoded with
+# errors="replace" because localized Windows prints in the OEM codepage, which
+# the default decoder can reject (that used to crash the agent at startup).
+NETSH = agent._system32("netsh.exe")
 
 
 def app_dir() -> str:
@@ -36,9 +40,9 @@ def app_dir() -> str:
 
 def configured_port() -> int:
     try:
-        with open(os.path.join(app_dir(), "config.json"), encoding="utf-8") as f:
+        with open(os.path.join(app_dir(), "config.json"), encoding="utf-8-sig") as f:
             return int(json.load(f).get("port", 8770))
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, AttributeError):
         return 8770
 
 
@@ -59,8 +63,8 @@ def rule_exists(port: int) -> bool:
     name = rule_name(port)
     try:
         res = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={name}"],
-            capture_output=True, text=True, timeout=15,
+            [NETSH, "advfirewall", "firewall", "show", "rule", f"name={name}"],
+            capture_output=True, text=True, errors="replace", timeout=15,
             creationflags=CREATE_NO_WINDOW,
         )
         return name.lower() in (res.stdout or "").lower()
@@ -71,10 +75,10 @@ def rule_exists(port: int) -> bool:
 def add_rule(port: int) -> bool:
     try:
         res = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "add", "rule",
+            [NETSH, "advfirewall", "firewall", "add", "rule",
              f"name={rule_name(port)}", "dir=in", "action=allow",
              "protocol=TCP", f"localport={port}"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, errors="replace", timeout=30,
             creationflags=CREATE_NO_WINDOW,
         )
         return res.returncode == 0

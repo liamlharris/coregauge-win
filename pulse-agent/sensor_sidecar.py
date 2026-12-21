@@ -77,6 +77,7 @@ PORT = int(os.environ.get("PULSE_SENSOR_PORT", "8771"))
 REFRESH_S = 3.0     # max CLI spawn rate (agent caches on its side anyway)
 RECHECK_S = 30.0    # re-check driver/CLI presence while unavailable
 ERR_LOG_S = 60.0    # throttle repeated error logging
+LOG_MAX_BYTES = 1024 * 1024  # rotate sensor_sidecar.log once it reaches this size
 TEMP_MIN, TEMP_MAX = 5.0, 115.0  # plausibility window for the parsed value
 CLI_TIMEOUT_S = 15.0
 LOOP_S = 0.5
@@ -99,6 +100,11 @@ _TEMP_RE = re.compile(r"(-?\d{1,3}(?:\.\d+)?)\s*Celsius")
 
 def log(msg):
     with _log_lock:
+        try:
+            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) >= LOG_MAX_BYTES:
+                os.replace(LOG_PATH, LOG_PATH + ".1")
+        except OSError:
+            pass
         try:
             with open(LOG_PATH, "a", encoding="utf-8") as f:
                 f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
@@ -221,11 +227,17 @@ def reader_loop():
     last_read = 0.0
     last_kind = None      # "ok" | error-detail string
     last_ok_temp = None
+    last_check = None     # when driver/CLI presence was last looked up
+    svc, cli_ok = None, False
     while True:
         now = time.time()
-        svc = driver_service_name()
+        # The driver lookup walks every registered service: do it every
+        # RECHECK_S, not on every LOOP_S tick.
+        if last_check is None or not 0 <= now - last_check < RECHECK_S:
+            last_check = now
+            svc = driver_service_name()
+            cli_ok = os.path.isfile(CLI_PATH)
         drv_ok = svc is not None
-        cli_ok = os.path.isfile(CLI_PATH)
         temp = None
         detail = "unavailable(driverService=%s,cliPresent=%s)" % (svc, cli_ok)
         read_now = False

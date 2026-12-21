@@ -16,6 +16,7 @@ import atexit
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -199,6 +200,8 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 SIDECAR_SENSORS_URL = os.environ.get(
     "PULSE_SENSOR_URL", "http://127.0.0.1:8771/sensors")
 _sidecar_cache = {"ts": 0.0, "temp": None}
+# A system-wide proxy must never see (or break) loopback requests.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _sidecar_lock = threading.Lock()
 
 
@@ -212,7 +215,7 @@ def _sensor_sidecar_temperature():
     try:
         req = urllib.request.Request(SIDECAR_SENSORS_URL,
                                      headers={"User-Agent": "pulse-agent"})
-        with urllib.request.urlopen(req, timeout=0.5) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=0.5) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         updated_at = data.get("updatedAt")
         if (not isinstance(updated_at, (int, float))
@@ -622,7 +625,8 @@ def load_config(path: str = CONFIG_PATH) -> dict:
     readable = False
     if os.path.exists(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            # utf-8-sig: Notepad / PowerShell 5 may save the file with a BOM.
+            with open(path, "r", encoding="utf-8-sig") as f:
                 file_cfg = json.load(f)
             if not isinstance(file_cfg, dict):
                 raise TypeError("config root must be a JSON object")
@@ -661,10 +665,31 @@ def get_os_version() -> str:
                 disp = winreg.QueryValueEx(key, "DisplayVersion")[0]
             except OSError:
                 pass
-            return f"{product} {disp}".strip()
+            try:
+                build = int(winreg.QueryValueEx(key, "CurrentBuildNumber")[0])
+            except (OSError, ValueError):
+                build = 0
+            return _windows_name(product, disp, build)
         except OSError:
             pass
     return platform.platform()
+
+
+def _windows_name(product: str, display: str, build: int) -> str:
+    """Windows 11 still reports ProductName "Windows 10 ..." in the registry;
+    the build number (22000+) is what tells the two apart."""
+    if build >= 22000 and product.startswith("Windows 10"):
+        product = "Windows 11" + product[len("Windows 10"):]
+    return f"{product} {display}".strip()
+
+
+def _system32(exe: str) -> str:
+    """Absolute System32 path of a Windows tool. Never a bare name: Windows
+    searches the application directory and cwd before PATH, so a planted exe
+    could run instead. Elsewhere (tests on POSIX) the bare command name."""
+    if os.name != "nt":
+        return exe.removesuffix(".exe")
+    return os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", exe)
 
 
 def _gpu_sort_key(entry: dict):
@@ -2554,7 +2579,7 @@ class Handler(BaseHTTPRequestHandler):
         if action not in ("shutdown", "restart", "cancel"):
             return self._send(400, {"error": "action must be shutdown|restart|cancel"})
         delay = int(cfg.get("powerDelaySeconds", 10))
-        exe = "shutdown.exe" if os.name == "nt" else "shutdown"
+        exe = _system32("shutdown.exe")
         if action == "cancel":
             args = [exe, "/a"]
         elif action == "shutdown":
@@ -2562,7 +2587,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             args = [exe, "/r", "/t", str(delay)]
         try:
-            res = subprocess.run(args, capture_output=True, text=True, timeout=10,
+            # errors="replace": localized Windows prints in the OEM codepage,
+            # which the default (ANSI) decoder can reject.
+            res = subprocess.run(args, capture_output=True, text=True,
+                                 errors="replace", timeout=10,
                                  creationflags=CREATE_NO_WINDOW)
         except (OSError, subprocess.SubprocessError) as e:
             return self._send(500, {"error": f"power command failed: {e}"})
@@ -2694,6 +2722,8 @@ def _relay_http(base, method, path, headers, body=None):
             code, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         code, raw = e.code, e.read()
+    except http.client.HTTPException as e:  # not an OSError: would end the relay thread
+        raise ConnectionError(f"bad HTTP response from the relay ({type(e).__name__})") from e
     try:
         return code, json.loads(raw or b"{}")
     except ValueError:
@@ -2783,8 +2813,10 @@ class RelayClient(threading.Thread):
             f"Sec-WebSocket-Version: 13\r\nX-Agent-Id: {self.agent_id}\r\n"
             f"Authorization: Bearer {secret}\r\n\r\n").encode())
         resp = b""
-        while b"\r\n\r\n" not in resp and len(resp) < 8192:
-            chunk = sock.recv(1024)
+        # One byte at a time: the relay pushes its first frame right behind the
+        # 101 response, and reading past the blank line would swallow it.
+        while not resp.endswith(b"\r\n\r\n") and len(resp) < 8192:
+            chunk = sock.recv(1)
             if not chunk:
                 break
             resp += chunk
@@ -2821,7 +2853,6 @@ class RelayClient(threading.Thread):
                     if k in _RELAY_HDRS and isinstance(v, str)}
         except (ValueError, KeyError, TypeError, AttributeError):
             return
-        import http.client
         try:
             c = http.client.HTTPConnection(*self.local, timeout=5)
             c.request(method, path, body=(fr.get("body") or "").encode() if method == "POST" else None,
@@ -2831,6 +2862,8 @@ class RelayClient(threading.Thread):
             c.close()
         except (OSError, http.client.HTTPException):
             status, body = 504, json.dumps({"error": "agent_timeout"})
+        except (ValueError, AttributeError):  # unencodable path/header, non-string body
+            status, body = 400, json.dumps({"error": "bad request"})
         try:
             with self._wlock:
                 _ws_send(sock, 1, json.dumps({"id": rid, "status": status, "body": body}).encode())

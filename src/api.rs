@@ -197,13 +197,14 @@ impl AgentClient {
 }
 
 fn friendly(e: &ureq::Error) -> String {
+    // By status code, not by text: an address such as 10.0.0.5:4010 in the
+    // error message must not read as a 401.
+    match e {
+        ureq::Error::StatusCode(401) => return "agent rejected the token (401)".into(),
+        ureq::Error::StatusCode(403) => return "action denied by agent policy (403)".into(),
+        _ => {}
+    }
     let s = e.to_string();
-    if s.contains("401") {
-        return "agent rejected the token (401)".into();
-    }
-    if s.contains("403") {
-        return "action denied by agent policy (403)".into();
-    }
     if s.contains("timeout") || s.contains("Timeout") {
         return "agent timed out".into();
     }
@@ -211,7 +212,15 @@ fn friendly(e: &ureq::Error) -> String {
 }
 #[cfg(test)]
 mod tests {
-    use super::Health;
+    use super::{friendly, Health};
+
+    #[test]
+    fn friendly_goes_by_status_code() {
+        assert!(friendly(&ureq::Error::StatusCode(401)).contains("token"));
+        assert!(friendly(&ureq::Error::StatusCode(403)).contains("policy"));
+        let e = ureq::Error::BadUri("10.0.0.5:4010".into());
+        assert!(!friendly(&e).contains("rejected"));
+    }
 
     #[test]
     fn health_relay_optional() {

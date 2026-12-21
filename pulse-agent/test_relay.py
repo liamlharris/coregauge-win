@@ -70,6 +70,7 @@ class FakeRelay:
     def __init__(self):
         self.conns = 0; self.registers = 0; self.sock = None; self.auth = None
         self.known = True; self.reject_all = False; self.proof = None  # R-5b modes
+        self.early = b""  # bytes sent in the same segment as the 101 response
         self.mints = []; self.refuse_mint = False  # POST /agent/device-tokens
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
@@ -112,7 +113,7 @@ class FakeRelay:
             if h.get("authorization") != "Bearer " + "s" * 64:
                 c.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"); c.close(); return
             acc = base64.b64encode(hashlib.sha1((h["sec-websocket-key"] + GUID).encode()).digest()).decode()
-            c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+            c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode() + self.early)
             self.sock = c; self.conns += 1
             while True:
                 op, d = A._ws_recv(c, 600)
@@ -246,6 +247,18 @@ def main():
         fr.drop()
         check("reconnects after drop (premium phase)", fr.wait_conns(3))
         check("new connection without a push -> premium unknown again", "premium" not in health()["relay"])
+        # The real relay pushes entitlement right behind the 101 response; both
+        # can arrive in one read, and the frame must not be swallowed.
+        ent = json.dumps({"type": "entitlement", "mode": "enforced", "entitled": True, "expires": None}).encode()
+        fr.early = bytes([0x81, len(ent)]) + ent
+        fr.drop()
+        check("reconnects with a push glued to the 101", fr.wait_conns(4))
+        check("push glued to the 101 is not lost", wait_premium({"mode": "enforced", "entitled": True, "expires": None}))
+        fr.early = b""
+        r = fr.call("GET", "/snapshot?x=\u20ac", {"X-Pulse-Token": TOK})
+        check("unencodable path -> 400 reply, not a silent timeout", r["status"] == 400, r)
+        r = fr.call("GET", "/health")
+        check("stream still in sync", r["status"] == 200, r)
         lg = log_of(tmp)
         check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
     finally:

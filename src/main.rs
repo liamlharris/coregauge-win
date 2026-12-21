@@ -1046,6 +1046,9 @@ fn main() {
                 set_str_if_changed!(ui, get_gpu_value, set_gpu_value, "—");
                 set_str_if_changed!(ui, get_gpu_arc, set_gpu_arc, "");
                 set_str_if_changed!(ui, get_gpu_temp, set_gpu_temp, "");
+                set_str_if_changed!(ui, get_gpu_sub, set_gpu_sub, "");
+                gpu_hist.clear();
+                set_str_if_changed!(ui, get_gpu_spark, set_gpu_spark, "");
             }
             // Memory
             if let Some(mem) = &snap.memory {
@@ -1541,7 +1544,9 @@ fn read_first_json_object(paths: &[std::path::PathBuf]) -> Option<serde_json::Va
         let Ok(text) = std::fs::read_to_string(p) else {
             continue;
         };
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        // Notepad / PowerShell 5 may save the file with a UTF-8 BOM.
+        let text = text.trim_start_matches('\u{feff}');
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
             if v.is_object() {
                 return Some(v);
             }
@@ -1550,12 +1555,20 @@ fn read_first_json_object(paths: &[std::path::PathBuf]) -> Option<serde_json::Va
     None
 }
 
+/// "port" as a usable TCP port; None when missing or outside 1-65535.
+fn json_port(v: &serde_json::Value) -> Option<u16> {
+    v.get("port")
+        .and_then(|x| x.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+}
+
 fn apply_conn_fields(out: &mut Settings, v: &serde_json::Value) {
     if let Some(h) = v.get("host").and_then(|x| x.as_str()) {
         out.host = h.to_string();
     }
-    if let Some(p) = v.get("port").and_then(|x| x.as_u64()) {
-        out.port = p as u16;
+    if let Some(p) = json_port(v) {
+        out.port = p;
     }
     if let Some(t) = v.get("token").and_then(|x| x.as_str()) {
         out.token = t.to_string();
@@ -1636,11 +1649,7 @@ fn local_conn_defaults() -> (u16, String) {
     let la = std::env::var("LOCALAPPDATA").ok();
     let candidates = agent_config_candidates(dir.as_deref(), la.as_deref());
     if let Some(v) = read_first_json_object(&candidates) {
-        let port = v
-            .get("port")
-            .and_then(|x| x.as_u64())
-            .map(|p| p as u16)
-            .unwrap_or(8770);
+        let port = json_port(&v).unwrap_or(8770);
         let token = v
             .get("token")
             .and_then(|x| x.as_str())
@@ -2106,6 +2115,20 @@ mod tests {
         assert!(s.light_theme);
         let j = settings_json(&s);
         assert!(j.get("token").is_none() && j.get("port").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_with_bom_and_bad_port_is_still_usable() {
+        let root = make_temp_dir("bom");
+        std::fs::write(
+            root.join("config.json"),
+            "\u{feff}{\"port\":74306,\"token\":\"bom-tok\"}",
+        )
+        .unwrap();
+        let s = discover_settings_from(Some(&root), None);
+        assert_eq!(s.token, "bom-tok");
+        assert_eq!(s.port, 8770, "an out-of-range port must not wrap around");
         let _ = std::fs::remove_dir_all(&root);
     }
 

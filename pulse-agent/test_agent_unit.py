@@ -8,6 +8,7 @@ ephemeral localhost socket for ?sort= HTTP handler checks).
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -223,12 +224,12 @@ try:
         with agent._sidecar_lock:
             agent._sidecar_cache["ts"] = 0.0
             agent._sidecar_cache["temp"] = None
-        with mock.patch("agent.urllib.request.urlopen",
+        with mock.patch("agent._NO_PROXY_OPENER.open",
                         return_value=fake_sidecar_url({"cpuTempC": 62.4, "updatedAt": now_wall[0] - 15.0})):
             check("sidecar stale (>10s) -> None", agent._sensor_sidecar_temperature() is None)
         with agent._sidecar_lock:
             agent._sidecar_cache["ts"] = 0.0
-        with mock.patch("agent.urllib.request.urlopen",
+        with mock.patch("agent._NO_PROXY_OPENER.open",
                         return_value=fake_sidecar_url({"cpuTempC": 62.4, "updatedAt": now_wall[0] - 2.0})):
             check("sidecar fresh (<10s) -> 62.4", agent._sensor_sidecar_temperature() == 62.4)
 
@@ -282,6 +283,52 @@ try:
           snap_nd["network"]["downloadKBs"] == 0.0 and snap_nd["network"]["uploadKBs"] == 0.0)
     check("negative disk delta clamped to 0.0",
           snap_nd["disk"]["readMBs"] == 0.0 and snap_nd["disk"]["writeMBs"] == 0.0)
+
+    # 7. Windows 11 keeps ProductName "Windows 10 ..." in the registry
+    check("build 22000+ is Windows 11",
+          agent._windows_name("Windows 10 Pro", "24H2", 26100) == "Windows 11 Pro 24H2")
+    check("Windows 10 build stays Windows 10",
+          agent._windows_name("Windows 10 Home", "22H2", 19045) == "Windows 10 Home 22H2")
+    check("Server name untouched",
+          agent._windows_name("Windows Server 2025 Standard", "", 26100)
+          == "Windows Server 2025 Standard")
+
+    # 8. config.json saved with a UTF-8 BOM (Notepad, PowerShell 5) keeps its token
+    bom_cfg = os.path.join(_tmpdir, "bom.json")
+    with open(bom_cfg, "w", encoding="utf-8-sig") as f:
+        json.dump({"token": "bom-token", "port": 9123}, f)
+    cfg_bom = agent.load_config(bom_cfg)
+    os.remove(bom_cfg)
+    check("BOM config is read", (cfg_bom["token"], cfg_bom["port"]) == ("bom-token", 9123))
+
+    # 9. Localized console output that the default codec rejects must not
+    # break /power or the first-run firewall check (0x81 = u-umlaut in cp850,
+    # undefined in cp1252 and invalid UTF-8).
+    import pulse_agent_main
+    real_run = subprocess.run
+
+    def fake_tool(rc):
+        code = f"import sys; sys.stderr.buffer.write(b'f\\x81r'); sys.stdout.buffer.write(b'f\\x81r'); sys.exit({rc})"
+        return lambda args, **kw: real_run([sys.executable, "-c", code], **kw)
+
+    def invoke_power(action):
+        sent = {}
+        h = SimpleNamespace(server=SimpleNamespace(config={"powerDelaySeconds": 10}),
+                            _client_ip=lambda: "test",
+                            _send=lambda code, payload: sent.update(code=code, payload=payload))
+        agent.Handler._power(h, {"action": action})
+        return sent["code"], sent["payload"]
+
+    with mock.patch("subprocess.run", side_effect=fake_tool(1116 % 256)):
+        code, payload = invoke_power("cancel")
+        check("undecodable shutdown.exe output is still reported",
+              code == 200 and payload["ok"] is False and payload["detail"].startswith("f"), payload)
+        check("undecodable netsh output is not a crash",
+              pulse_agent_main.rule_exists(8770) is False)
+    with mock.patch("subprocess.run", side_effect=fake_tool(0)):
+        code, payload = invoke_power("restart")
+        check("restart reports its countdown",
+              (code, payload) == (200, {"ok": True, "action": "restart", "delaySeconds": 10}), payload)
 
     print(f"ALL AGENT UNIT TESTS PASSED ({PASS} checks)")
 finally:
