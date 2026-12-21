@@ -3,7 +3,8 @@
 
 use std::os::windows::process::CommandExt;
 
-pub const GITHUB_REPO: &str = "jerkin-it/pulse-win";
+// Public repo: the anonymous Releases API works with no token.
+pub const GITHUB_REPO: &str = "liamlharris/coregauge-win";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -191,32 +192,32 @@ mod tests {
 
     #[test]
     fn release_json_skips_draft_and_prerelease() {
-        let draft = r#"{"tag_name":"v0.7.0","draft":true,"prerelease":false,"html_url":"https://github.com/jerkin-it/pulse-win/releases/tag/v0.7.0"}"#;
+        let draft = r#"{"tag_name":"v0.7.0","draft":true,"prerelease":false,"html_url":"https://github.com/liamlharris/coregauge-win/releases/tag/v0.7.0"}"#;
         assert_eq!(parse_release_json(draft), None);
 
-        let pre = r#"{"tag_name":"v0.7.0","draft":false,"prerelease":true,"html_url":"https://github.com/jerkin-it/pulse-win/releases/tag/v0.7.0"}"#;
+        let pre = r#"{"tag_name":"v0.7.0","draft":false,"prerelease":true,"html_url":"https://github.com/liamlharris/coregauge-win/releases/tag/v0.7.0"}"#;
         assert_eq!(parse_release_json(pre), None);
 
-        let stable = r#"{"tag_name":"v0.6.2","draft":false,"prerelease":false,"html_url":"https://github.com/jerkin-it/pulse-win/releases/tag/v0.6.2"}"#;
+        let stable = r#"{"tag_name":"v0.6.2","draft":false,"prerelease":false,"html_url":"https://github.com/liamlharris/coregauge-win/releases/tag/v0.6.2"}"#;
         assert_eq!(
             parse_release_json(stable),
             Some(ReleaseInfo {
                 version: "0.6.2".into(),
-                url: "https://github.com/jerkin-it/pulse-win/releases/tag/v0.6.2".into(),
+                url: "https://github.com/liamlharris/coregauge-win/releases/tag/v0.6.2".into(),
             })
         );
     }
 
     #[test]
     fn malicious_html_url_falls_back_to_releases_latest() {
-        let fallback = "https://github.com/jerkin-it/pulse-win/releases/latest";
+        let fallback = "https://github.com/liamlharris/coregauge-win/releases/latest";
         for bad in [
             "https://evil.example/PulseWin.exe",
-            "https://github.com/jerkin-it/pulse-win.evil.com/releases/tag/v9.9.9",
-            "http://github.com/jerkin-it/pulse-win/releases/tag/v0.6.2",
+            "https://github.com/liamlharris/coregauge-win.evil.com/releases/tag/v9.9.9",
+            "http://github.com/liamlharris/coregauge-win/releases/tag/v0.6.2",
             "javascript:alert(1)",
-            "https://github.com/jerkin-it/pulse-win/releases & calc.exe",
-            "https://github.com/jerkin-it/pulse-win/releases\"bad",
+            "https://github.com/liamlharris/coregauge-win/releases & calc.exe",
+            "https://github.com/liamlharris/coregauge-win/releases\"bad",
             "",
         ] {
             assert_eq!(validate_release_url(bad), fallback);
@@ -230,6 +231,21 @@ mod tests {
                 url: fallback.into(),
             })
         );
+    }
+
+    #[test]
+    fn real_github_manifest_parses_for_this_repo() {
+        // Trimmed shape of GET /repos/{GITHUB_REPO}/releases/latest (extra keys must be ignored).
+        let json = format!(
+            r#"{{"url":"https://api.github.com/repos/{GITHUB_REPO}/releases/1","html_url":"https://github.com/{GITHUB_REPO}/releases/tag/v1.0.1","id":1,"tag_name":"v1.0.1","target_commitish":"main","name":"CoreGauge 1.0.1","draft":false,"prerelease":false,"published_at":"2026-12-21T00:00:00Z","assets":[{{"name":"CoreGauge-client.zip","browser_download_url":"https://github.com/{GITHUB_REPO}/releases/download/v1.0.1/CoreGauge-client.zip"}}],"body":"notes"}}"#
+        );
+        let info = parse_release_json(&json).expect("manifest parses");
+        assert_eq!(info.version, "1.0.1");
+        assert_eq!(info.url, format!("https://github.com/{GITHUB_REPO}/releases/tag/v1.0.1"));
+        assert!(is_newer("1.0.0", &info.version));
+        assert_eq!(default_api_url(), format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"));
+        // GitHub's 404 body for "no releases yet" is not a release.
+        assert_eq!(parse_release_json(r#"{"message":"Not Found","status":"404"}"#), None);
     }
 
     #[test]

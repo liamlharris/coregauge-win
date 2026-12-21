@@ -54,6 +54,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\package-client.ps1 -Cl
 
 Output: `dist\CoreGauge-client.zip`. `-Smoke` runs `--smoke` against the local agent first and refuses to pack on failure.
 
+## Updates and publishing a release
+
+CoreGauge checks `https://api.github.com/repos/liamlharris/coregauge-win/releases/latest` (public repo, no token) at most once a day. It only shows a notice that links to the release page; it never downloads or runs anything. Drafts, prereleases and tags that are not `vX.Y.Z` are ignored. Until the first release exists the API returns 404 and the check is skipped quietly. `PULSE_UPDATE_URL` overrides the API URL for testing.
+
+To publish a release (on the Windows PC):
+
+1. Bump `version` in `Cargo.toml` (e.g. `1.0.1`), commit and push.
+2. `powershell -NoProfile -ExecutionPolicy Bypass -File tools\package-client.ps1 -Smoke` → `dist\CoreGauge-client.zip`.
+3. `gh release create v1.0.1 dist\CoreGauge-client.zip -R liamlharris/coregauge-win --title "CoreGauge 1.0.1" --notes "..."` (not `--draft` or `--prerelease`, or clients won't see it).
+4. Check: `curl -s https://api.github.com/repos/liamlharris/coregauge-win/releases/latest` shows `"tag_name": "v1.0.1"`.
+
 ## Headless / testing flags
 
 All of these exit without opening a window (except the `--ui-*` hooks and `-pulseTheme`, which open the window and drive it deterministically for screenshots):
