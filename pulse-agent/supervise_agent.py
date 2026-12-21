@@ -2,7 +2,7 @@ r"""Pulse agent supervisor — auto-restarts agent.py if it crashes or is killed
 
 Run THIS instead of agent.py for unattended operation:
 
-    python D:\PulseAgent\supervise_agent.py
+    python supervise_agent.py
 
 Why: a bare `python agent.py` dies permanently on any unhandled crash until
 someone notices. This supervisor restarts it with capped exponential backoff
@@ -30,6 +30,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUP_LOG = os.path.join(HERE, "supervisor.log")
@@ -40,13 +41,17 @@ MIN_BACKOFF = 1.0
 MAX_BACKOFF = 10.0
 LONG_RUN_RESET = 60.0  # seconds the agent must run before backoff resets
 STANDBY_POLL = 5.0     # seconds between port probes while standing by
+LOG_MAX_BYTES = 2 * 1024 * 1024  # rotate supervisor.log once it reaches this size
+
+# A system-wide proxy must never see (or break) the loopback probe.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _agent_port():
     """Port the agent serves on (from config.json; default 8770). Token ignored."""
     try:
         import json
-        with open(os.path.join(HERE, "config.json"), encoding="utf-8") as f:
+        with open(os.path.join(HERE, "config.json"), encoding="utf-8-sig") as f:
             return int(json.load(f).get("port", 8770))
     except Exception:
         return 8770
@@ -55,8 +60,7 @@ def _agent_port():
 def port_serving(port):
     """True if something healthy answers /health on the agent port."""
     try:
-        import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=2) as r:
+        with _NO_PROXY_OPENER.open("http://127.0.0.1:%d/health" % port, timeout=2) as r:
             return r.status == 200
     except Exception:
         return False
@@ -65,9 +69,19 @@ child = None
 _stop = False
 
 
+def _rotate_log_if_needed():
+    """Size-based rotation: supervisor.log -> supervisor.log.1 (one backup)."""
+    try:
+        if os.path.exists(SUP_LOG) and os.path.getsize(SUP_LOG) >= LOG_MAX_BYTES:
+            os.replace(SUP_LOG, SUP_LOG + ".1")
+    except OSError:
+        pass
+
+
 def log(msg):
     line = "%s SUPERVISOR %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
     try:
+        _rotate_log_if_needed()
         with open(SUP_LOG, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
@@ -130,8 +144,8 @@ def main():
         # instead of crash-looping a duplicate agent that can never bind.
         if port_serving(port):
             stand_by(port)
-            if _stop:
-                break
+        if _stop:  # signal may land during the port check/stand-by: never spawn after it
+            break
         started = time.time()
         child = subprocess.Popen([PYTHON, AGENT], cwd=HERE)
         log("agent.py started as pid %d" % child.pid)
