@@ -766,6 +766,52 @@ try:
 finally:
     mod._gpu_spawn = real_spawn18
 
+# ---- 19. system VRAM: nvidia-smi memory.used/memory.total (MiB) reach
+# /snapshot as gpu.memoryUsedGB/memoryTotalGB (GiB floats, 2 dp); with no
+# nvidia-smi the gpu object is null, nothing spawns, and the payload still
+# serializes. Values below are a synthetic 16 GB card (no real-machine data).
+import json as _json
+
+check(mod._GPU_QUERY_FIELDS.split(",")[3:5] == ["memory.used", "memory.total"],
+      "vram: main query carries memory.used,memory.total at cols 4-5")
+
+
+def _fake_spawn19(fields, timeout, clock=None):
+    if fields == mod._GPU_QUERY_FIELDS:
+        return "ok", "NVIDIA GeForce RTX 5070 Ti, 48, 14, 15053, 16303\n", None
+    return "ok", "285.3, 0x0\n", None
+
+
+real_spawn19 = mod._gpu_spawn
+mod._gpu_spawn = _fake_spawn19
+try:
+    snap19 = mod.Sampler({})._collect()
+finally:
+    mod._gpu_spawn = real_spawn19
+g19 = snap19.get("gpu") or {}
+check(g19.get("memoryUsedGB") == 14.7 and g19.get("memoryTotalGB") == 15.92,
+      f"vram: MiB -> GB in /snapshot (got {g19.get('memoryUsedGB')}/"
+      f"{g19.get('memoryTotalGB')})")
+check(all(type(g19.get(k)) is float for k in ("memoryUsedGB", "memoryTotalGB")),
+      "vram: memoryUsedGB/memoryTotalGB are floats (iOS decodes Double)")
+check(_json.loads(_json.dumps(snap19))["gpu"]["memoryTotalGB"] == 15.92,
+      "vram: survives JSON serialization")
+
+real_res19, real_popen19 = mod._resolve_nvidia_smi, mod.subprocess.Popen
+popens19 = []
+mod._resolve_nvidia_smi = lambda: None          # no NVIDIA GPU / driver
+mod.subprocess.Popen = lambda *a, **k: popens19.append(a) or real_popen19(*a, **k)
+try:
+    snap19n = mod.Sampler({})._collect()
+finally:
+    mod._resolve_nvidia_smi, mod.subprocess.Popen = real_res19, real_popen19
+check("gpu" in snap19n and snap19n["gpu"] is None,
+      "vram: no nvidia-smi -> gpu key present and null")
+check(not any("nvidia-smi" in str(a) for a in popens19),
+      "vram: no nvidia-smi -> zero nvidia-smi spawns")
+check(_json.loads(_json.dumps(snap19n))["gpu"] is None,
+      "vram: null-gpu snapshot serializes cleanly")
+
 
 if FAILS:
     print(f"FAILURES: {len(FAILS)}")

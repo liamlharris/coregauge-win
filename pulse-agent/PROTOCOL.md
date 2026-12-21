@@ -119,6 +119,12 @@ Field notes:
   core indexing in that case. **null** when the deltas are unavailable
   (first sample after agent start) — clients show "n/a" until the next
   tick.
+- `gpu.memoryUsedGB` / `gpu.memoryTotalGB`: system-wide dedicated VRAM of the
+  FIRST GPU, from `nvidia-smi memory.used` / `memory.total` (MiB / 1024, 2 dp —
+  GiB, the same units Task Manager labels "GB"). Always numbers when the `gpu`
+  object is present; a malformed or `[N/A]` row nulls the whole `gpu` object
+  rather than emitting partial fields. AMD/Intel GPUs: no VRAM is reported
+  (`gpu` is null) — nvidia-smi is the only system GPU source.
 - `gpu.powerW` (ADDED): board power draw in watts from `nvidia-smi power.draw`
   (tolerant parsing, like the history recorder's `gpuPowerW`). **null** when
   there is no NVIDIA GPU or the field is unavailable. Reads the FIRST GPU
