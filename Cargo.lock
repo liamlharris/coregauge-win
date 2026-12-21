@@ -13,6 +13,7 @@ dependencies = [
  "slint",
  "slint-build",
  "ureq",
+ "windows",
  "winreg",
 ]
 

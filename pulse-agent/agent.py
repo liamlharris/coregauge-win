@@ -45,7 +45,33 @@ try:
 except ImportError:
     win32pdh = None  # absent: per-process GPU stats degrade to null
 
-if getattr(sys, "frozen", False):
+
+
+def _store_data_dir():
+    """Per-user data folder when running from a Microsoft Store (MSIX) install,
+    else None. The install folder is read-only there. src/store.rs resolves the
+    same folder, and Windows deletes it when the app is uninstalled."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    try:
+        length = ctypes.c_uint32(0)
+        # ERROR_INSUFFICIENT_BUFFER = there is a package name to return;
+        # an unpackaged process gets APPMODEL_ERROR_NO_PACKAGE (15700).
+        if ctypes.windll.kernel32.GetCurrentPackageFullName(
+                ctypes.byref(length), None) != 122:
+            return None
+        path = os.path.join(os.environ["LOCALAPPDATA"], "PulseAgent")
+        os.makedirs(path, exist_ok=True)
+        return path
+    except (AttributeError, KeyError, OSError):
+        return None
+
+
+STORE_DATA_DIR = _store_data_dir()
+if STORE_DATA_DIR:
+    HERE = STORE_DATA_DIR
+elif getattr(sys, "frozen", False):
     # PyInstaller bundle: keep config/logs next to the .exe, NOT in the
     # temporary _MEI extraction dir (else the token regenerates every run).
     HERE = os.path.dirname(os.path.abspath(sys.executable))

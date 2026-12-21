@@ -54,6 +54,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\package-client.ps1 -Cl
 
 Output: `dist\CoreGauge-client.zip`. `-Smoke` runs `--smoke` against the local agent first and refuses to pack on failure.
 
+## Microsoft Store package
+
+See [packaging/msix/README.md](packaging/msix/README.md).
+
 ## Updates and publishing a release
 
 CoreGauge checks `https://api.github.com/repos/liamlharris/coregauge-win/releases/latest` (public repo, no token) at most once a day. It only shows a notice that links to the release page; it never downloads or runs anything. Drafts, prereleases and tags that are not `vX.Y.Z` are ignored. Until the first release exists the API returns 404 and the check is skipped quietly. `PULSE_UPDATE_URL` overrides the API URL for testing.

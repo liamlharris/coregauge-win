@@ -28,7 +28,10 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def app_dir() -> str:
-    """Directory the user sees: next to the .exe when frozen, else next to sources."""
+    """Directory the user sees: next to the .exe when frozen, else next to sources.
+    A Store install keeps its data in the per-user folder instead."""
+    if agent.STORE_DATA_DIR:
+        return agent.STORE_DATA_DIR
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
@@ -106,6 +109,8 @@ def elevate_and_add(port: int) -> bool:
 
 
 def ensure_firewall(port: int) -> None:
+    if agent.STORE_DATA_DIR:
+        return  # the package manifest declares the rule; no UAC prompt needed
     if rule_exists(port):
         print(f"[firewall] rule '{rule_name(port)}' present — OK")
         return

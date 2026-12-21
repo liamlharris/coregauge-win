@@ -7,6 +7,7 @@ slint::include_modules!();
 
 mod api;
 mod pairing;
+mod store;
 mod update;
 
 use api::{AgentClient, Premium, Snapshot};
@@ -307,6 +308,22 @@ fn main() {
         return;
     }
 
+    // Filled in once the window exists; a second launch then shows it.
+    let window: Arc<Mutex<Option<slint::Weak<AppWindow>>>> = Arc::default();
+    {
+        let window = window.clone();
+        let first = store::claim_single_instance(move || {
+            if let Some(ui) = window.lock().unwrap().as_ref() {
+                let _ = ui.upgrade_in_event_loop(|ui| {
+                    let _ = ui.window().show();
+                });
+            }
+        });
+        if !first {
+            return;
+        }
+    }
+
     let settings = Arc::new(Mutex::new(discover_settings()));
     let shared = Arc::new(Mutex::new(Shared::default()));
 
@@ -388,6 +405,7 @@ fn main() {
 
     // ---- UI ----
     let ui = AppWindow::new().expect("failed to create window");
+    *window.lock().unwrap() = Some(ui.as_weak());
 
     // seed setup form from discovered settings
     {
@@ -403,6 +421,7 @@ fn main() {
         ui.set_light_theme(s.light_theme);
         ui.set_cfg_light_theme(s.light_theme);
         ui.set_cfg_remote(s.remote);
+        ui.set_store_install(store::is_packaged());
         ui.set_app_version(format!("v{}", update::CURRENT_VERSION).into());
     }
     apply_color_scheme(&ui, settings.lock().unwrap().light_theme);
@@ -799,7 +818,7 @@ fn main() {
     }
     {
         let last_check = settings.lock().unwrap().last_update_check;
-        if update::should_auto_check(last_check, update::now_unix_secs()) {
+        if !store::is_packaged() && update::should_auto_check(last_check, update::now_unix_secs()) {
             let ui_w = ui.as_weak();
             let settings = settings.clone();
             let shared = shared.clone();
@@ -1202,7 +1221,7 @@ fn main() {
     // Upgrade a legacy bare Run entry (registered before --minimized existed)
     // so the next login is tray-only. Only when the entry points at THIS exe
     // — never rewrite a registration belonging to another copy of the app.
-    if autostart_enabled() {
+    if !store::is_packaged() && autostart_enabled() {
         if let Some(v) = autostart_value() {
             let same_exe = std::env::current_exe()
                 .map(|p| {
@@ -1223,7 +1242,8 @@ fn main() {
     // directly: no window flash, tray icon is the way back in. Falls back to
     // a normal shown window when the tray is unavailable — an invisible
     // process with no tray icon could not be summoned again.
-    let start_minimized = argv.iter().any(|a| a == "--minimized");
+    let start_minimized =
+        argv.iter().any(|a| a == "--minimized") || store::launched_at_sign_in();
     if start_minimized && tray.is_some() {
         // The backend creates the platform window VISIBLE by default, so
         // skipping run()'s show() is not enough: hide it up front (the state
@@ -1245,6 +1265,7 @@ fn main() {
         eprintln!("window error: {e}");
         std::process::exit(1);
     }
+    store::stop_agent();
 }
 
 // ---- headless UI test hooks (inert without the flag; used for screenshots) ----
@@ -1373,7 +1394,8 @@ fn smoke() {
 
 fn settings_path() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.parent().unwrap_or(std::path::Path::new("."));
+    let dir = store::data_dir()
+        .unwrap_or_else(|| exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     let cg = dir.join("coregauge.json");
     if cg.exists() || !dir.join("pulsewin.json").exists() {
         cg
@@ -1514,6 +1536,12 @@ fn exe_dir() -> Option<std::path::PathBuf> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
+/// Where settings and the agent's config live: next to the exe, or the
+/// per-user data folder for a Store install (its exe folder is read-only).
+fn state_dir() -> Option<std::path::PathBuf> {
+    store::data_dir().or_else(exe_dir)
+}
+
 fn agent_config_candidates(
     exe_dir: Option<&std::path::Path>,
     local_app_data: Option<&str>,
@@ -1621,7 +1649,7 @@ fn discover_settings_from(
 }
 
 fn discover_settings() -> Settings {
-    let dir = exe_dir();
+    let dir = state_dir();
     let la = std::env::var("LOCALAPPDATA").ok();
     let mut out = discover_settings_from(dir.as_deref(), la.as_deref());
     // Registry is the source of truth for autostart — pulsewin.json's copy is
@@ -1632,7 +1660,7 @@ fn discover_settings() -> Settings {
 
 /// Port + token of the LOCAL agent's config.json (unified with discovery order).
 fn local_conn_defaults() -> (u16, String) {
-    let dir = exe_dir();
+    let dir = state_dir();
     let la = std::env::var("LOCALAPPDATA").ok();
     let candidates = agent_config_candidates(dir.as_deref(), la.as_deref());
     if let Some(v) = read_first_json_object(&candidates) {
@@ -1683,12 +1711,15 @@ fn ensure_local_host_running(host: &str, port: u16, token: &str) {
             if let Some(parent) = exe.parent() {
                 cmd.current_dir(parent);
             }
-            let _ = cmd
+            if let Ok(child) = cmd
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+                .spawn()
+            {
+                store::remember_agent(child);
+            }
             return;
         }
     }
@@ -1765,6 +1796,9 @@ fn autostart_value() -> Option<String> {
 /// True when the Run key holds a non-empty value. The registry is the source
 /// of truth — pulsewin.json's copy is informational only.
 fn autostart_enabled() -> bool {
+    if store::is_packaged() {
+        return store::startup_enabled();
+    }
     autostart_value()
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
@@ -1773,6 +1807,9 @@ fn autostart_enabled() -> bool {
 /// Point (on) or remove (off) the per-user Run entry at the current exe.
 /// HKCU needs no admin and affects the current user only.
 fn set_autostart(on: bool) -> Result<(), String> {
+    if store::is_packaged() {
+        return store::set_startup(on);
+    }
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);

@@ -364,6 +364,8 @@ export component AppWindow inherits Window {
     in property <string> update-badge: "";
     in property <string> update-status: "";
     in property <string> app-version: "v1.0.0";
+    /// Microsoft Store install: the Store updates the app, so hide our own check.
+    in property <bool> store-install: false;
 
     callback save-setup();
     callback test-connection();
@@ -1048,7 +1050,7 @@ export component AppWindow inherits Window {
                                     spacing: 8px;
                                     Text { text: "CoreGauge " + root.app-version; color: root.pal-text-2; font-size: 12px; }
                                     Rectangle { horizontal-stretch: 1; }
-                                    Button { text: "Check for updates"; clicked => { root.check-updates(); } }
+                                    if !root.store-install : Button { text: "Check for updates"; clicked => { root.check-updates(); } }
                                 }
                                 if root.update-status != "" : Text { text: root.update-status; color: root.pal-text-2; font-size: 11px; wrap: word-wrap; }
                                 Text { text: root.setup-msg; color: root.pal-text-2; font-size: 11px; wrap: word-wrap; }
