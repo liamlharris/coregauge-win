@@ -76,6 +76,12 @@ network client.
 - `relay` appears ONLY while relay is enabled (`relayEnabled: true`):
   `connected` mirrors the live relay session (WSS up = true). Additive;
   older clients ignore it. Absence means relay is off.
+- `relay.premium` `{"mode": "stub"|"enforced", "entitled": bool, "expires":
+  RFC3339|null}`: the last Premium state the relay pushed down the tunnel
+  (`{"type":"entitlement",...}` frame, sent on connect and on every purchase,
+  renewal, refund, revoke or expiry; no `id`, never replayed, no reply).
+  Absent until the first push. Display only: the relay enforces, the agent
+  never gates. Same key as the Linux agent.
 
 ### GET /snapshot  (optional `?sort=cpu|memory|gpu|gpu_util`)
 Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names):
@@ -361,6 +367,30 @@ Body: `{"action": "shutdown" | "restart" | "cancel"}`
   source IP**; so are 401 rejections (`AUDIT 401 unauthorized <METHOD> <path> from <ip>`)
   and refused self-kills. Log lines are prefixed `AUDIT` for easy grepping.
 
+### POST /relay/device-token  (X-Pulse-Token auth, LAN only)
+
+Lets a phone that was paired over the LAN (QR from the Windows app, no relay
+info) get relay access without re-pairing: the agent mints a relay
+`deviceToken` exactly like `--relay-pair` and hands it back. The phone calls
+this while it is on the LAN, then stores the result as the PC's relay info.
+
+Request body (optional): `{"name": "Bill's iPhone"}` — used as the relay-side
+label (printable chars, 64 max; default `Phone`).
+
+| Status | Body | Meaning |
+|---|---|---|
+| 200 | `{"relayUrl", "agentId", "deviceToken", "deviceTokenId"}` | minted; `deviceTokenId` is what `--relay-revoke` takes |
+| 401 | `{"error"}` | bad or missing `X-Pulse-Token` |
+| 403 | `{"error": "relay pairing is LAN-only"}` | request came through the relay tunnel |
+| 409 | `{"error"}` | `relayEnabled` is false, or the agent has not registered with the relay yet |
+| 502 | `{"error"}` | the relay refused the mint |
+| 503 | `{"error": "relay unreachable"}` | network error talking to the relay |
+
+Older agents answer 404; clients treat any non-200 as "try again later".
+Each successful call is audit-logged (`AUDIT relay device token minted id=…
+label=… from <ip>`); the token itself is never logged. Same contract as the
+Linux agent.
+
 ## Relay transport
 
 Optional (`relayEnabled`, default on). Transport only — the v1 wire schema is
@@ -371,7 +401,9 @@ replays each one against its own HTTP server over loopback and answers
 `{id, status, body}` with exactly that response. Because it is the same
 handler, `X-Pulse-Token`, the kill denylist, `enableKill` and `enablePower`
 apply unchanged (loopback requests appear in AUDIT lines as `127.0.0.1`).
-Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded. Per-request
+Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded, and the agent
+adds `X-CoreGauge-Via-Relay: 1` to every replayed request so LAN-only routes
+(`POST /relay/device-token`) can refuse tunnel traffic. Per-request
 timeout 5 s; keepalive ping/pong 30 s; reconnect with exponential backoff
 (1 s → 60 s cap, jittered), one log line per state change. Full relay
 contract: `Shared/CoreGauge-Relay-Contract.md`.

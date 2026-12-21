@@ -2,7 +2,7 @@
 agent over WSS-less loopback. Asserts: register+connect, frames replay through the
 real handler (auth 401, kill 403 when disabled / 200 + AUDIT when enabled), reconnect
 after the relay drops, no secret in agent.log, and ZERO relay traffic when relayEnabled=false."""
-import argparse, base64, hashlib, json, os, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import argparse, base64, hashlib, json, os, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import agent as A
 
@@ -70,6 +70,7 @@ class FakeRelay:
     def __init__(self):
         self.conns = 0; self.registers = 0; self.sock = None; self.auth = None
         self.known = True; self.reject_all = False; self.proof = None  # R-5b modes
+        self.mints = []; self.refuse_mint = False  # POST /agent/device-tokens
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
         self.cv = threading.Condition(); self.replies = {}
@@ -93,6 +94,15 @@ class FakeRelay:
                 self.proof = json.loads(rest[:n]).get("tokenProof")
                 body = json.dumps({"ok": True, "agentSecret": "s" * 64}).encode()
                 c.sendall(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+                c.close(); return
+            if line.startswith("POST /agent/device-tokens"):
+                n = int(h.get("content-length", 0))
+                while len(rest) < n: rest += c.recv(4096)
+                ok = h.get("authorization") == "Bearer " + "s" * 64 and not self.refuse_mint
+                self.mints.append((h.get("x-agent-id"), json.loads(rest[:n] or b"{}").get("label")))
+                st, body = (b"201 Created", json.dumps({"ok": True, "deviceToken": "d" * 43, "deviceTokenId": len(self.mints)}).encode()) \
+                    if ok else (b"401 Unauthorized", b'{"error":"invalid agent credentials"}')
+                c.sendall(b"HTTP/1.1 %s\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (st, len(body), body))
                 c.close(); return
             self.auth = (h.get("authorization"), h.get("x-agent-id"))
             err = "invalid agent credentials" if self.reject_all else None if self.known else "unknown agent"
@@ -141,6 +151,13 @@ def main():
     check("relayEnabled=false: no relay secret file", not os.path.exists(os.path.join(tmp, "relay_secret.json")))
     h0 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5).read())
     check("relayEnabled=false: no relay key in /health", "relay" not in h0, sorted(h0))
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/relay/device-token", data=b"{}", method="POST",
+                                 headers={"X-Pulse-Token": TOK, "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=5); st = 200
+    except urllib.error.HTTPError as e:
+        st = e.code
+    check("relayEnabled=false: /relay/device-token -> 409, no relay traffic", st == 409 and fr.registers == 0, st)
     stop_agent(tmp, proc)
     # --- enabled ---------------------------------------------------------------
     tmp, proc = start_agent(args.agent, PORT_ON, TOK, prefix="pulse_relay_on_",
@@ -170,10 +187,65 @@ def main():
         check("kill is AUDITed in agent.log", "AUDIT" in log_of(tmp) and str(victim.pid) in log_of(tmp))
         r = fr.call("GET", "/nope", {"X-Pulse-Token": TOK})
         check("unknown path -> agent's 404", r["status"] == 404, r)
+        # --- POST /relay/device-token: LAN-paired phone gets relay access -----
+        def lan_mint(token=TOK, body=b'{"name": "Bill\'s iPhone\\n"}', extra=None):
+            req = urllib.request.Request(f"http://127.0.0.1:{PORT_ON}/relay/device-token", data=body, method="POST",
+                                         headers={"X-Pulse-Token": token, "Content-Type": "application/json", **(extra or {})})
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read() or b"{}")
+        st, j = lan_mint()
+        check("LAN /relay/device-token -> 200 with relay pairing info",
+              st == 200 and j.get("deviceToken") == "d" * 43 and j.get("agentId") == aid
+              and j.get("relayUrl") == f"http://127.0.0.1:{RPORT}" and j.get("deviceTokenId") == 1, (st, j))
+        check("mint used agent secret + agentId, label from name (control chars stripped)",
+              fr.mints[-1] == (aid, "Bill's iPhone"), fr.mints)
+        check("mint is AUDITed without the device token", "AUDIT relay device token minted id=1" in log_of(tmp)
+              and "d" * 43 not in log_of(tmp))
+        st, j = lan_mint(body=b"{}")
+        check("no name -> default label", st == 200 and fr.mints[-1][1] == "Phone", (st, fr.mints))
+        n = len(fr.mints)
+        st, _ = lan_mint(token="wrong")
+        check("LAN /relay/device-token bad token -> 401, no mint", st == 401 and len(fr.mints) == n)
+        r = fr.call("POST", "/relay/device-token", {"X-Pulse-Token": TOK, "Content-Type": "application/json"}, "{}")
+        check("/relay/device-token through the relay -> 403, no mint", r["status"] == 403 and len(fr.mints) == n, r)
+        r = fr.call("POST", "/relay/device-token", {"X-Pulse-Token": TOK, "x-coregauge-via-relay": "", "X-CoreGauge-Via-Relay": ""}, "{}")
+        check("frame can't clear the via-relay stamp -> still 403", r["status"] == 403 and len(fr.mints) == n, r)
+        fr.refuse_mint = True
+        st, j = lan_mint()
+        check("relay refuses the mint -> 502", st == 502, (st, j))
+        fr.refuse_mint = False
         fr.drop()
         check("reconnects after relay drop", fr.wait_conns(2))
         r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
         check("works after reconnect", r["status"] == 200, r)
+        # --- relay-pushed Premium state -> /health relay.premium ---------------
+        def health():
+            return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT_ON}/health", timeout=5).read())
+        def push(obj):
+            A._ws_send(fr.sock, 1, json.dumps(obj).encode(), mask=False)
+        def wait_premium(want, t=5):
+            end = time.time() + t
+            while time.time() < end:
+                if health()["relay"].get("premium") == want: return True
+                time.sleep(0.1)
+            return False
+        check("no push yet -> no relay.premium in /health", "premium" not in health()["relay"])
+        exp = "2027-01-21T00:00:00Z"
+        push({"type": "entitlement", "mode": "enforced", "entitled": True, "expires": exp})
+        check("entitlement push -> /health relay.premium", wait_premium({"mode": "enforced", "entitled": True, "expires": exp}))
+        push({"type": "entitlement", "mode": "bogus", "entitled": "yes"})
+        push({"type": "entitlement", "mode": "enforced", "entitled": False, "expires": None})
+        check("malformed push ignored, expiry push -> entitled false",
+              wait_premium({"mode": "enforced", "entitled": False, "expires": None}))
+        check("premium changes logged", "relay: premium active" in log_of(tmp) and "relay: premium inactive" in log_of(tmp))
+        r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
+        check("replay still works after pushes", r["status"] == 200, r)
+        fr.drop()
+        check("reconnects after drop (premium phase)", fr.wait_conns(3))
+        check("new connection without a push -> premium unknown again", "premium" not in health()["relay"])
         lg = log_of(tmp)
         check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
     finally:

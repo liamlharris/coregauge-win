@@ -2318,6 +2318,11 @@ class Handler(BaseHTTPRequestHandler):
                 # present only when relayEnabled — its absence is the
                 # client's cue that relay is off.
                 payload["relay"] = {"connected": relay.is_connected()}
+                ent = relay.entitlement()
+                if ent is not None:
+                    # Additive: last Premium state the relay pushed (display
+                    # only — the relay enforces, the agent never gates).
+                    payload["relay"]["premium"] = dict(ent)
             return self._send(200, payload)
         if not self._authorized():
             return self._reject_unauthorized()
@@ -2421,7 +2426,43 @@ class Handler(BaseHTTPRequestHandler):
             return self._kill(body)
         if path == "/power":
             return self._power(body)
+        if path == "/relay/device-token":
+            return self._relay_device_token(body)
         return self._send(404, {"error": "not found"})
+
+    def _relay_device_token(self, body: dict):
+        """POST /relay/device-token (LAN only): mint a relay deviceToken for a
+        phone that already holds the LAN token, so a LAN-paired phone gets
+        remote access without re-pairing (PROTOCOL.md). Same relay call as
+        --relay-pair. Refused when the request came through the relay tunnel:
+        RelayClient stamps every replayed frame with _VIA_RELAY_HDR, and frame
+        headers can't set it (only _RELAY_HDRS are forwarded)."""
+        if self._hdr_all(_VIA_RELAY_HDR):
+            return self._send(403, {"error": "relay pairing is LAN-only"})
+        cfg = self.server.config
+        relay = getattr(self.server, "relay", None)
+        if not cfg.get("relayEnabled") or relay is None:
+            return self._send(409, {"error": "relay is disabled"})
+        secret = _relay_secret()
+        if secret is None:
+            return self._send(409, {"error": "relay not registered yet"})
+        name = body.get("name")
+        label = "".join(ch for ch in name if ch.isprintable()).strip()[:64] \
+            if isinstance(name, str) else ""
+        label = label or "Phone"
+        try:
+            code, j = _relay_http(cfg["relayUrl"], "POST", "/agent/device-tokens",
+                                  {"X-Agent-Id": relay.agent_id, "Authorization": f"Bearer {secret}"},
+                                  {"label": label})
+        except (OSError, ValueError):
+            return self._send(503, {"error": "relay unreachable"})
+        tok = j.get("deviceToken") if isinstance(j, dict) else None
+        if code != 201 or not isinstance(tok, str) or not tok:
+            return self._send(502, {"error": f"relay refused the pairing token (HTTP {code})"})
+        tid = j.get("deviceTokenId")
+        log(f"AUDIT relay device token minted id={tid} label={label!r} from {self._client_ip()}")
+        return self._send(200, {"relayUrl": cfg["relayUrl"], "agentId": relay.agent_id,
+                                "deviceToken": tok, "deviceTokenId": tid})
 
     def _kill(self, body: dict):
         cfg = self.server.config
@@ -2576,6 +2617,9 @@ class PulseServer(ThreadingHTTPServer):
 # Minimal hand-rolled RFC6455 client (stdlib only: agent has no pip deps).
 RELAY_SECRET_PATH = os.path.join(HERE, "relay_secret.json")  # 0600, git-ignored
 _RELAY_HDRS = ("X-Pulse-Token", "Content-Type", "Accept")
+# Stamped by RelayClient on every replayed frame (never forwarded from a frame):
+# lets LAN-only routes refuse tunnel traffic. Same name as the Linux agent.
+_VIA_RELAY_HDR = "X-CoreGauge-Via-Relay"
 _WS_MAX = 2 * 1024 * 1024
 
 
@@ -2685,6 +2729,7 @@ class RelayClient(threading.Thread):
         self._stop_ev = threading.Event()
         self._sock = None
         self._wlock = threading.Lock()
+        self._entitlement = None  # relay-pushed Premium state, see _note_entitlement
 
     def stop(self):
         self._stop_ev.set()
@@ -2697,6 +2742,32 @@ class RelayClient(threading.Thread):
 
     def is_connected(self):
         return self._sock is not None
+
+    def entitlement(self):
+        """Last relay-pushed Premium state ({mode, entitled, expires}) or None."""
+        return self._entitlement
+
+    def _note_entitlement(self, raw):
+        """Relay push {"type":"entitlement","mode","entitled","expires"} (no id,
+        no reply). Returns True if the frame was one; it is never replayed."""
+        if b'"entitlement"' not in raw:  # cheap pre-filter: replay frames are hot
+            return False
+        try:
+            fr = json.loads(raw)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(fr, dict) or fr.get("type") != "entitlement" or "id" in fr:
+            return False
+        mode, ent, exp = fr.get("mode"), fr.get("entitled"), fr.get("expires")
+        if mode not in ("stub", "enforced") or not isinstance(ent, bool):
+            return True  # malformed push: swallow, keep the last good state
+        new = {"mode": mode, "entitled": ent,
+               "expires": exp if isinstance(exp, str) and len(exp) <= 40 else None}
+        old, self._entitlement = self._entitlement, new
+        if old is None or old["entitled"] != ent or old["mode"] != mode:
+            log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
+                f"{', expires ' + new['expires'] if new['expires'] else ''})")
+        return True
 
     def _handshake(self, secret):
         u = urlparse(self.base)
@@ -2739,7 +2810,7 @@ class RelayClient(threading.Thread):
                 sock.close()
         return sock
 
-    def _handle(self, sock, raw):
+    def _handle_frame(self, sock, raw):
         """Replay one relay frame through the local HTTP handler; reply {id,status,body}."""
         try:
             fr = json.loads(raw)
@@ -2754,7 +2825,7 @@ class RelayClient(threading.Thread):
         try:
             c = http.client.HTTPConnection(*self.local, timeout=5)
             c.request(method, path, body=(fr.get("body") or "").encode() if method == "POST" else None,
-                      headers={**hdrs, "Connection": "close"})
+                      headers={**hdrs, _VIA_RELAY_HDR: "1", "Connection": "close"})
             r = c.getresponse()
             status, body = r.status, r.read().decode("utf-8", "replace")
             c.close()
@@ -2768,6 +2839,9 @@ class RelayClient(threading.Thread):
 
     def _session(self, secret):
         sock = self._handshake(secret)
+        # A relay without entitlement pushes sends none: per-connection state,
+        # so a reconnect never shows a cached Premium against an older relay.
+        self._entitlement = None
         self._sock = sock
         log("relay: connected")
         try:
@@ -2788,7 +2862,9 @@ class RelayClient(threading.Thread):
                 elif op == 8:
                     raise ConnectionError("relay sent close")
                 elif op == 1:
-                    threading.Thread(target=self._handle, args=(sock, data), daemon=True).start()
+                    if self._note_entitlement(data):
+                        continue
+                    threading.Thread(target=self._handle_frame, args=(sock, data), daemon=True).start()
         finally:
             self._sock = None
             try:

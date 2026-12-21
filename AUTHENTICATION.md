@@ -55,6 +55,21 @@ random PIN; clients skip the hash check and just show it for matching.
 **The link and QR are secrets** — they carry the LAN token and the device
 token. Treat them like passwords.
 
+## Device tokens for LAN-paired phones: `POST /relay/device-token`
+
+A phone paired from the Windows app's QR holds only the LAN token. While it
+is on the LAN it calls `POST /relay/device-token` with that token; the agent
+mints a `deviceToken` with its agent secret (the same relay call as
+`--relay-pair`) and returns `relayUrl`/`agentId`/`deviceToken`. So someone can
+pair once, use CoreGauge free on the LAN, buy Premium later, and have relay
+access with no re-pairing: the phone already holds a device token, uploads its
+receipt to the relay, and the relay unlocks (or, on expiry, 402s) that token.
+Nothing is sent to the PC on purchase or expiry; the agent never gates.
+
+The route is LAN-only: the agent stamps every relay-replayed request with
+`X-CoreGauge-Via-Relay`, which a relay frame cannot set or clear, and the
+route answers 403 when it is present. Full contract: pulse-agent/PROTOCOL.md.
+
 ## Relay connect
 
 The agent holds a WebSocket tunnel to `wss://<relayUrl>/agent/connect` with
