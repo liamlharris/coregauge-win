@@ -76,6 +76,12 @@ network client.
 - `relay` appears ONLY while relay is enabled (`relayEnabled: true`):
   `connected` mirrors the live relay session (WSS up = true). Additive;
   older clients ignore it. Absence means relay is off.
+- `relay.premium` `{"mode": "stub"|"enforced", "entitled": bool, "expires":
+  RFC3339|null}`: the last Premium state the relay pushed down the tunnel
+  (`{"type":"entitlement",...}` frame, sent on connect and on every purchase,
+  renewal, refund, revoke or expiry; no `id`, never replayed, no reply).
+  Absent until the first push. Display only: the relay enforces, the agent
+  never gates. Same key as the Linux agent.
 
 ### GET /snapshot  (optional `?sort=cpu|memory|gpu|gpu_util`)
 Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names):

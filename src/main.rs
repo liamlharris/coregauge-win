@@ -9,7 +9,7 @@ mod api;
 mod pairing;
 mod update;
 
-use api::{AgentClient, Snapshot};
+use api::{AgentClient, Premium, Snapshot};
 use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::sync::{Arc, Mutex};
@@ -78,6 +78,8 @@ struct Shared {
     connected: bool,
     /// Agent's relay link from /health; None = no relay or agent offline.
     relay: Option<bool>,
+    /// Last Premium state the relay pushed to the agent (via /health).
+    premium: Option<Premium>,
     last_error: String,
     /// One-shot message for the setup dialog (set from poller/test thread).
     notice: Option<String>,
@@ -326,6 +328,7 @@ fn main() {
             let mut client: Option<AgentClient> = None;
             let mut key = (String::new(), 0u16, String::new());
             let mut last_ok = false;
+            let mut last_premium: Option<Premium> = None;
             loop {
                 let (host, port, token, poll_ms) = {
                     let mut s = settings.lock().unwrap();
@@ -351,10 +354,20 @@ fn main() {
                 }
                 let result = client.as_ref().unwrap().snapshot();
                 last_ok = result.is_ok();
-                let relay = if last_ok { client.as_ref().unwrap().relay_connected() } else { None };
+                let relay = if last_ok { client.as_ref().unwrap().relay() } else { None };
+                let premium = relay.as_ref().and_then(|r| r.premium.clone());
                 {
                     let mut sh = shared.lock().unwrap();
-                    sh.relay = relay;
+                    sh.relay = relay.map(|r| r.connected);
+                    // Toast only on a real change between two known states, so
+                    // startup and offline blips (premium None) stay quiet.
+                    if premium.is_some() {
+                        if let Some(msg) = premium_change_msg(last_premium.as_ref(), premium.as_ref()) {
+                            sh.action_msg = Some((msg.to_string(), Instant::now() + Duration::from_secs(10)));
+                        }
+                        last_premium = premium.clone();
+                    }
+                    sh.premium = premium;
                     match result {
                         Ok(snap) => {
                             sh.latest = Some(Arc::new(snap));
@@ -935,14 +948,10 @@ fn main() {
             set_str_if_changed!(ui, get_phone_host, set_phone_host, phone_host);
             set_str_if_changed!(ui, get_phone_port, set_phone_port, phone_port);
 
-            let relay_text = match sh.relay {
-                Some(true) => "Relay on",
-                Some(false) => "Relay off",
-                None => "",
-            };
+            let (relay_text, relay_ok) = relay_pill(sh.relay, sh.premium.as_ref());
             set_str_if_changed!(ui, get_relay_text, set_relay_text, relay_text);
-            if ui.get_relay_on() != (sh.relay == Some(true)) {
-                ui.set_relay_on(sh.relay == Some(true));
+            if ui.get_relay_on() != relay_ok {
+                ui.set_relay_on(relay_ok);
             }
             if !sh.connected {
                 set_str_if_changed!(ui, get_conn_state, set_conn_state, "PC offline");
@@ -1933,9 +1942,66 @@ fn probe_power() {
     }
 }
 
+/// Relay pill text + green/amber. Premium wording only once the relay
+/// enforces it; in stub mode (free testing) the pill stays "Relay on".
+fn relay_pill(connected: Option<bool>, premium: Option<&Premium>) -> (&'static str, bool) {
+    let enforced = premium.filter(|p| p.mode == "enforced");
+    match (connected, enforced) {
+        (Some(true), Some(p)) if p.entitled => ("Relay on \u{00b7} Premium", true),
+        (Some(true), Some(_)) => ("Relay needs Premium", false),
+        (Some(true), None) => ("Relay on", true),
+        (Some(false), _) => ("Relay off", false),
+        (None, _) => ("", false),
+    }
+}
+
+/// Toast for a Premium change the relay pushed (purchase, renewal after a
+/// lapse, expiry, refund). None when nothing user-visible changed.
+fn premium_change_msg(old: Option<&Premium>, new: Option<&Premium>) -> Option<&'static str> {
+    let (old, new) = (old?, new?);
+    if new.mode != "enforced" || old.entitled == new.entitled {
+        return None;
+    }
+    // Leaving free testing for "enforced, not entitled" is not an expiry.
+    if !new.entitled && old.mode != "enforced" {
+        return None;
+    }
+    Some(if new.entitled {
+        "Premium unlocked \u{2014} remote access via the relay is on."
+    } else {
+        "Premium ended \u{2014} remote access is off. The LAN keeps working."
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prem(mode: &str, entitled: bool) -> Premium {
+        Premium { mode: mode.into(), entitled, expires: None }
+    }
+
+    #[test]
+    fn relay_pill_premium_states() {
+        assert_eq!(relay_pill(None, None), ("", false));
+        assert_eq!(relay_pill(Some(false), Some(&prem("enforced", true))), ("Relay off", false));
+        assert_eq!(relay_pill(Some(true), None), ("Relay on", true));
+        assert_eq!(relay_pill(Some(true), Some(&prem("stub", false))), ("Relay on", true));
+        assert_eq!(relay_pill(Some(true), Some(&prem("enforced", true))), ("Relay on \u{00b7} Premium", true));
+        assert_eq!(relay_pill(Some(true), Some(&prem("enforced", false))), ("Relay needs Premium", false));
+    }
+
+    #[test]
+    fn premium_toasts_only_on_real_changes() {
+        let (on, off) = (prem("enforced", true), prem("enforced", false));
+        assert!(premium_change_msg(None, Some(&on)).is_none(), "first sight is not a change");
+        assert!(premium_change_msg(Some(&on), Some(&on)).is_none());
+        assert!(premium_change_msg(Some(&off), Some(&on)).unwrap().starts_with("Premium unlocked"));
+        assert!(premium_change_msg(Some(&on), Some(&off)).unwrap().starts_with("Premium ended"));
+        assert!(premium_change_msg(Some(&prem("stub", true)), Some(&off)).is_none(), "end of free testing");
+        assert!(premium_change_msg(Some(&prem("stub", false)), Some(&on)).is_some());
+        assert!(premium_change_msg(Some(&on), Some(&prem("stub", true))).is_none());
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(tag: &str) -> std::path::PathBuf {

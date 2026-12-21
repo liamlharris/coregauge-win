@@ -2318,6 +2318,11 @@ class Handler(BaseHTTPRequestHandler):
                 # present only when relayEnabled — its absence is the
                 # client's cue that relay is off.
                 payload["relay"] = {"connected": relay.is_connected()}
+                ent = relay.entitlement()
+                if ent is not None:
+                    # Additive: last Premium state the relay pushed (display
+                    # only — the relay enforces, the agent never gates).
+                    payload["relay"]["premium"] = dict(ent)
             return self._send(200, payload)
         if not self._authorized():
             return self._reject_unauthorized()
@@ -2724,6 +2729,7 @@ class RelayClient(threading.Thread):
         self._stop_ev = threading.Event()
         self._sock = None
         self._wlock = threading.Lock()
+        self._entitlement = None  # relay-pushed Premium state, see _note_entitlement
 
     def stop(self):
         self._stop_ev.set()
@@ -2736,6 +2742,32 @@ class RelayClient(threading.Thread):
 
     def is_connected(self):
         return self._sock is not None
+
+    def entitlement(self):
+        """Last relay-pushed Premium state ({mode, entitled, expires}) or None."""
+        return self._entitlement
+
+    def _note_entitlement(self, raw):
+        """Relay push {"type":"entitlement","mode","entitled","expires"} (no id,
+        no reply). Returns True if the frame was one; it is never replayed."""
+        if b'"entitlement"' not in raw:  # cheap pre-filter: replay frames are hot
+            return False
+        try:
+            fr = json.loads(raw)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(fr, dict) or fr.get("type") != "entitlement" or "id" in fr:
+            return False
+        mode, ent, exp = fr.get("mode"), fr.get("entitled"), fr.get("expires")
+        if mode not in ("stub", "enforced") or not isinstance(ent, bool):
+            return True  # malformed push: swallow, keep the last good state
+        new = {"mode": mode, "entitled": ent,
+               "expires": exp if isinstance(exp, str) and len(exp) <= 40 else None}
+        old, self._entitlement = self._entitlement, new
+        if old is None or old["entitled"] != ent or old["mode"] != mode:
+            log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
+                f"{', expires ' + new['expires'] if new['expires'] else ''})")
+        return True
 
     def _handshake(self, secret):
         u = urlparse(self.base)
@@ -2827,6 +2859,8 @@ class RelayClient(threading.Thread):
                 elif op == 8:
                     raise ConnectionError("relay sent close")
                 elif op == 1:
+                    if self._note_entitlement(data):
+                        continue
                     threading.Thread(target=self._handle_frame, args=(sock, data), daemon=True).start()
         finally:
             self._sock = None

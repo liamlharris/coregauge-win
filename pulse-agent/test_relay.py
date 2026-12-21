@@ -221,6 +221,28 @@ def main():
         check("reconnects after relay drop", fr.wait_conns(2))
         r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
         check("works after reconnect", r["status"] == 200, r)
+        # --- relay-pushed Premium state -> /health relay.premium ---------------
+        def health():
+            return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT_ON}/health", timeout=5).read())
+        def push(obj):
+            A._ws_send(fr.sock, 1, json.dumps(obj).encode(), mask=False)
+        def wait_premium(want, t=5):
+            end = time.time() + t
+            while time.time() < end:
+                if health()["relay"].get("premium") == want: return True
+                time.sleep(0.1)
+            return False
+        check("no push yet -> no relay.premium in /health", "premium" not in health()["relay"])
+        exp = "2027-01-21T00:00:00Z"
+        push({"type": "entitlement", "mode": "enforced", "entitled": True, "expires": exp})
+        check("entitlement push -> /health relay.premium", wait_premium({"mode": "enforced", "entitled": True, "expires": exp}))
+        push({"type": "entitlement", "mode": "bogus", "entitled": "yes"})
+        push({"type": "entitlement", "mode": "enforced", "entitled": False, "expires": None})
+        check("malformed push ignored, expiry push -> entitled false",
+              wait_premium({"mode": "enforced", "entitled": False, "expires": None}))
+        check("premium changes logged", "relay: premium active" in log_of(tmp) and "relay: premium inactive" in log_of(tmp))
+        r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
+        check("replay still works after pushes", r["status"] == 200, r)
         lg = log_of(tmp)
         check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
     finally:

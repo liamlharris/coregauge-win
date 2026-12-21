@@ -94,6 +94,19 @@ pub struct Health {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Relay {
     pub connected: bool,
+    /// Last Premium state the relay pushed to the agent (absent until one arrives).
+    #[serde(default)]
+    pub premium: Option<Premium>,
+}
+
+/// Display only: the relay enforces Premium, the agent and app never gate.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Premium {
+    /// "stub" (free during testing) or "enforced".
+    pub mode: String,
+    pub entitled: bool,
+    #[serde(default)]
+    pub expires: Option<String>,
 }
 
 pub struct AgentClient {
@@ -128,10 +141,10 @@ impl AgentClient {
             .map_err(|e| e.to_string())
     }
 
-    /// Relay link state from /health: None = agent has no relay (pill hidden).
-    pub fn relay_connected(&self) -> Option<bool> {
+    /// Relay state from /health: None = agent has no relay (pill hidden).
+    pub fn relay(&self) -> Option<Relay> {
         let h: Health = serde_json::from_str(&self.health().ok()?).ok()?;
-        h.relay.map(|r| r.connected)
+        h.relay
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, String> {
@@ -207,6 +220,13 @@ mod tests {
         let h: Health =
             serde_json::from_str(r#"{"ok":true,"version":1,"pcName":"x","relay":{"connected":true}}"#)
                 .unwrap();
-        assert_eq!(h.relay.map(|r| r.connected), Some(true));
+        assert_eq!(h.relay.as_ref().map(|r| r.connected), Some(true));
+        assert!(h.relay.unwrap().premium.is_none());
+        let h: Health = serde_json::from_str(
+            r#"{"ok":true,"relay":{"connected":true,"premium":{"mode":"enforced","entitled":false,"expires":null}}}"#,
+        )
+        .unwrap();
+        let p = h.relay.unwrap().premium.unwrap();
+        assert_eq!((p.mode.as_str(), p.entitled, p.expires), ("enforced", false, None));
     }
 }
