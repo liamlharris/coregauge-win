@@ -243,6 +243,9 @@ def main():
         check("premium changes logged", "relay: premium active" in log_of(tmp) and "relay: premium inactive" in log_of(tmp))
         r = fr.call("GET", "/health", {"X-Pulse-Token": TOK})
         check("replay still works after pushes", r["status"] == 200, r)
+        fr.drop()
+        check("reconnects after drop (premium phase)", fr.wait_conns(3))
+        check("new connection without a push -> premium unknown again", "premium" not in health()["relay"])
         lg = log_of(tmp)
         check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
     finally:

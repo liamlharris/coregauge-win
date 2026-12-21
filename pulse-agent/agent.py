@@ -2839,6 +2839,9 @@ class RelayClient(threading.Thread):
 
     def _session(self, secret):
         sock = self._handshake(secret)
+        # A relay without entitlement pushes sends none: per-connection state,
+        # so a reconnect never shows a cached Premium against an older relay.
+        self._entitlement = None
         self._sock = sock
         log("relay: connected")
         try:
