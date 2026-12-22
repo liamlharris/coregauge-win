@@ -9,6 +9,7 @@ Easiest: run the **Store package** workflow (Actions tab, "Run workflow"). It bu
 On a Windows PC with Rust, Python 3.12 and the Windows SDK:
 
 ```
+$env:RUSTFLAGS = "-C target-feature=+crt-static"   # no Visual C++ runtime needed on the PC
 cargo build --release
 cd pulse-agent
 python -m pip install -r ../packaging/msix/requirements.txt

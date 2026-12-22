@@ -39,6 +39,9 @@ def main() -> None:
     for needed in (args.exe, args.agent_dir / "PulseAgent.exe"):
         if not needed.is_file():
             ap.error(f"missing {needed}")
+    if b"vcruntime140" in args.exe.read_bytes().lower():
+        ap.error(f"{args.exe} needs the Visual C++ runtime, which a clean PC lacks; "
+                 'build it with RUSTFLAGS="-C target-feature=+crt-static"')
 
     version = cargo_version() + ".0"  # the Store reserves the fourth part
     manifest = (HERE / "AppxManifest.xml").read_text(encoding="utf-8")
