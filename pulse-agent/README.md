@@ -129,7 +129,7 @@ The Mac-side app lives at `/Users/bill/Desktop/Pulse`.
   already emits `Connection: close`, so 501-with-body can't desync.
   Battery extended to **23 checks** (the 2 smuggling proofs red against
   the pre-fix build, all green after).
-- It is **currently running** on port **8770** (`0.0.0.0`, LAN IP 192.168.1.213)
+- It is **currently running** on port **8770** (`0.0.0.0`)
   under a **supervisor** (`supervise_agent.py`) that auto-restarts it within
   ~1 s if it ever crashes or is killed — verified by hard-kill test 2026-12-12.
 - The agent **refuses to kill its own supervision chain** (its parent process
@@ -155,9 +155,12 @@ The Mac-side app lives at `/Users/bill/Desktop/Pulse`.
   it automatically) and **autostarts at every logon** via
   `Startup\PulseAgent.vbs` (hidden, no admin). If it is ever stopped:
   double-click **`run_agent.bat`** (keep the window open), or
-  `cd D:\PulseAgent && python agent.py`. For unattended operation prefer
-  `python D:\PulseAgent\supervise_agent.py` (see its docstring for stop rules).
+  `python agent.py` in this folder. For unattended operation prefer
+  `python supervise_agent.py` (see its docstring for stop rules).
 - Requires: Python 3 + `psutil` (`pip install psutil`).
+
+LAN discovery (on by default): the agent announces this PC on the local network (mDNS, UDP 5353) so the
+phone app lists it by itself. Set `"discoveryEnabled": false` and restart to disable.
 
 Relay (on by default): `"relayEnabled": true` and
 `"relayUrl": "https://relay.coregauge.app"` (defaults) in `config.json`; set

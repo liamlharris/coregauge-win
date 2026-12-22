@@ -5,9 +5,9 @@ live system stats and process/power control over LAN HTTP. The Pulse iPhone app
 (Mac: `/Users/bill/Desktop/Pulse`) consumes it through a `MonitorServicing`-conforming
 network client.
 
-- **Base URL**: `http://<windows-lan-ip>:8770` (LAN IP currently `192.168.1.213`; port from `config.json`)
+- **Base URL**: `http://<windows-lan-ip>:8770` (port from `config.json`)
 - **Auth**: every endpoint EXCEPT `GET /health` requires header `X-Pulse-Token: <token>`.
-  Token lives in `D:\PulseAgent\config.json` (generated on first run). Never commit it.
+  Token lives in `config.json` next to the agent (generated on first run). Never commit it.
 - **Errors**: non-2xx responses carry `{"error": "<message>"}`. Codes:
   400 bad input (malformed or non-object JSON body, invalid fields, unsupported
   `Transfer-Encoding`, unparseable or ambiguous `Content-Length`), 401 unauthorized, 403 denied by policy, 404 unknown
@@ -390,6 +390,16 @@ Older agents answer 404; clients treat any non-200 as "try again later".
 Each successful call is audit-logged (`AUDIT relay device token minted id=…
 label=… from <ip>`); the token itself is never logged. Same contract as the
 Linux agent.
+
+## LAN discovery (mDNS)
+Optional (`discoveryEnabled`, default on). The agent answers DNS-SD queries for
+`_coregauge._tcp.local` on UDP 5353 of every LAN interface: PTR to
+`<PC name>._coregauge._tcp.local`, SRV with the HTTP port, an empty TXT, and A
+with that interface's own address. The SRV host is `coregauge-<agentId prefix>.local`,
+so it never clashes with the system's own `.local` name. If two PCs share a name, the id prefix is added:
+`PC (3f2b)`. Only senders on the same subnet are answered. Nothing beyond the
+name, address and port is announced; the token is still needed for every
+endpoint except `/health`. Pinned by `test_discovery.py`.
 
 ## Relay transport
 

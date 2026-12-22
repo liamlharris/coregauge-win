@@ -1,0 +1,62 @@
+name: Store package
+
+# Builds the Microsoft Store package and installs it on a clean Windows machine.
+# The .msix to upload to Partner Center is attached to the run as an artifact.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/store-package.yml"
+      - "packaging/**"
+      - "pulse-agent/*.py"
+      - "pulse-agent/PulseAgentStore.spec"
+      - "src/**"
+      - "ui/**"
+      - "Cargo.*"
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+
+  msix:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the app
+        run: cargo build --release --locked
+      - name: Build the agent
+        working-directory: pulse-agent
+        run: |
+          python -m pip install --quiet -r ../packaging/msix/requirements.txt
+          python -m PyInstaller --noconfirm PulseAgentStore.spec
+      - name: Build the package
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          "SDK_BIN=$($sdk.DirectoryName)" >> $env:GITHUB_ENV
+          python packaging/msix/build_msix.py --sdk-bin $sdk.DirectoryName
+      - name: Install and test it
+        run: |
+          $msix = (Get-ChildItem dist\*.msix).FullName
+          packaging/msix/test_msix.ps1 -Msix $msix -SdkBin $env:SDK_BIN -Shot "$PWD\dist\installed.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: store-package
+          path: |
+            dist/*.msix
+            dist/installed.png

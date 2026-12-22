@@ -16,12 +16,14 @@ import atexit
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
 import platform
 import re
 import secrets
+import select
 import shutil
 import socket
 import ssl
@@ -45,7 +47,33 @@ try:
 except ImportError:
     win32pdh = None  # absent: per-process GPU stats degrade to null
 
-if getattr(sys, "frozen", False):
+
+
+def _store_data_dir():
+    """Per-user data folder when running from a Microsoft Store (MSIX) install,
+    else None. The install folder is read-only there. src/store.rs resolves the
+    same folder, and Windows deletes it when the app is uninstalled."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    try:
+        length = ctypes.c_uint32(0)
+        # ERROR_INSUFFICIENT_BUFFER = there is a package name to return;
+        # an unpackaged process gets APPMODEL_ERROR_NO_PACKAGE (15700).
+        if ctypes.windll.kernel32.GetCurrentPackageFullName(
+                ctypes.byref(length), None) != 122:
+            return None
+        path = os.path.join(os.environ["LOCALAPPDATA"], "PulseAgent")
+        os.makedirs(path, exist_ok=True)
+        return path
+    except (AttributeError, KeyError, OSError):
+        return None
+
+
+STORE_DATA_DIR = _store_data_dir()
+if STORE_DATA_DIR:
+    HERE = STORE_DATA_DIR
+elif getattr(sys, "frozen", False):
     # PyInstaller bundle: keep config/logs next to the .exe, NOT in the
     # temporary _MEI extraction dir (else the token regenerates every run).
     HERE = os.path.dirname(os.path.abspath(sys.executable))
@@ -72,6 +100,7 @@ DEFAULT_CONFIG = {
     "relayEnabled": True,          # outbound WSS to the relay; on by default — premium
                                    # gating is enforced server-side
     "relayUrl": "https://relay.coregauge.app",
+    "discoveryEnabled": True,      # announce on the LAN so the phone app finds this PC
     "bindHost": "0.0.0.0",        # interface to bind (0.0.0.0 or 127.0.0.1)
 }
 
@@ -89,7 +118,8 @@ NUMERIC_CONFIG = {
     "idleUpdateSeconds": (5.0, 86400.0, float),
     "historyRetentionHours": (1, 168, int),
 }
-BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "relayEnabled")
+BOOL_CONFIG = ("enableKill", "enablePower", "historyEnabled", "relayEnabled",
+               "discoveryEnabled")
 
 
 def _coerce_bounded_num(raw, lo, hi, cast):
@@ -199,6 +229,8 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 SIDECAR_SENSORS_URL = os.environ.get(
     "PULSE_SENSOR_URL", "http://127.0.0.1:8771/sensors")
 _sidecar_cache = {"ts": 0.0, "temp": None}
+# A system-wide proxy must never see (or break) loopback requests.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _sidecar_lock = threading.Lock()
 
 
@@ -212,7 +244,7 @@ def _sensor_sidecar_temperature():
     try:
         req = urllib.request.Request(SIDECAR_SENSORS_URL,
                                      headers={"User-Agent": "pulse-agent"})
-        with urllib.request.urlopen(req, timeout=0.5) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=0.5) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         updated_at = data.get("updatedAt")
         if (not isinstance(updated_at, (int, float))
@@ -622,7 +654,8 @@ def load_config(path: str = CONFIG_PATH) -> dict:
     readable = False
     if os.path.exists(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            # utf-8-sig: Notepad / PowerShell 5 may save the file with a BOM.
+            with open(path, "r", encoding="utf-8-sig") as f:
                 file_cfg = json.load(f)
             if not isinstance(file_cfg, dict):
                 raise TypeError("config root must be a JSON object")
@@ -661,10 +694,31 @@ def get_os_version() -> str:
                 disp = winreg.QueryValueEx(key, "DisplayVersion")[0]
             except OSError:
                 pass
-            return f"{product} {disp}".strip()
+            try:
+                build = int(winreg.QueryValueEx(key, "CurrentBuildNumber")[0])
+            except (OSError, ValueError):
+                build = 0
+            return _windows_name(product, disp, build)
         except OSError:
             pass
     return platform.platform()
+
+
+def _windows_name(product: str, display: str, build: int) -> str:
+    """Windows 11 still reports ProductName "Windows 10 ..." in the registry;
+    the build number (22000+) is what tells the two apart."""
+    if build >= 22000 and product.startswith("Windows 10"):
+        product = "Windows 11" + product[len("Windows 10"):]
+    return f"{product} {display}".strip()
+
+
+def _system32(exe: str) -> str:
+    """Absolute System32 path of a Windows tool. Never a bare name: Windows
+    searches the application directory and cwd before PATH, so a planted exe
+    could run instead. Elsewhere (tests on POSIX) the bare command name."""
+    if os.name != "nt":
+        return exe.removesuffix(".exe")
+    return os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", exe)
 
 
 def _gpu_sort_key(entry: dict):
@@ -2554,7 +2608,7 @@ class Handler(BaseHTTPRequestHandler):
         if action not in ("shutdown", "restart", "cancel"):
             return self._send(400, {"error": "action must be shutdown|restart|cancel"})
         delay = int(cfg.get("powerDelaySeconds", 10))
-        exe = "shutdown.exe" if os.name == "nt" else "shutdown"
+        exe = _system32("shutdown.exe")
         if action == "cancel":
             args = [exe, "/a"]
         elif action == "shutdown":
@@ -2562,7 +2616,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             args = [exe, "/r", "/t", str(delay)]
         try:
-            res = subprocess.run(args, capture_output=True, text=True, timeout=10,
+            # errors="replace": localized Windows prints in the OEM codepage,
+            # which the default (ANSI) decoder can reject.
+            res = subprocess.run(args, capture_output=True, text=True,
+                                 errors="replace", timeout=10,
                                  creationflags=CREATE_NO_WINDOW)
         except (OSError, subprocess.SubprocessError) as e:
             return self._send(500, {"error": f"power command failed: {e}"})
@@ -2608,6 +2665,266 @@ class PulseServer(ThreadingHTTPServer):
         else:
             import traceback
             log(f"handler error from {ip}: {exc!r}\n{traceback.format_exc()}")
+
+
+# ---- LAN discovery (mDNS / DNS-SD, RFC 6762 + 6763) ------------------------
+# Announces this agent as _coregauge._tcp so the phone app lists it by itself.
+# Hand-rolled because the agent ships without pip dependencies, and kept in this
+# file because that is what installs and self-update replace. It shares UDP 5353
+# with the system's own responder (avahi / Windows DNS client).
+_MDNS_ADDR = ("224.0.0.251", 5353)
+_MDNS_SERVICE = ("_coregauge", "_tcp", "local")
+_MDNS_META = ("_services", "_dns-sd", "_udp", "local")  # "which services exist?"
+_DNS_A, _DNS_PTR, _DNS_TXT, _DNS_SRV, _DNS_ANY = 1, 12, 16, 33, 255
+
+
+def _dns_name(labels) -> bytes:
+    out = b""
+    for label in labels:
+        raw = label.encode("utf-8")[:63].decode("utf-8", "ignore").encode("utf-8")
+        out += bytes([len(raw)]) + raw
+    return out + b"\0"
+
+
+def _dns_read_name(data: bytes, off: int):
+    """(lower-cased labels, offset after the name); follows compression."""
+    labels, end = [], None
+    for _ in range(128):  # bounds pointer loops
+        n = data[off]
+        if n >= 0xC0:
+            end = off + 2 if end is None else end
+            off = ((n & 0x3F) << 8) | data[off + 1]
+        elif n == 0:
+            return tuple(labels), (off + 1 if end is None else end)
+        else:
+            labels.append(data[off + 1:off + 1 + n].decode("utf-8", "replace").lower())
+            off += 1 + n
+    raise ValueError("bad DNS name")
+
+
+def _dns_parse(data: bytes):
+    """(id, is_response, [(name, type, wants_unicast)], [(name, type, srv_target)])."""
+    qid, flags, nq, na, _ns, _ar = struct.unpack_from(">6H", data)
+    off, questions, answers = 12, [], []
+    for _ in range(nq):
+        name, off = _dns_read_name(data, off)
+        qtype, qclass = struct.unpack_from(">2H", data, off)
+        off += 4
+        questions.append((name, qtype, bool(qclass & 0x8000)))
+    for _ in range(na):
+        name, off = _dns_read_name(data, off)
+        rtype, _cls, _ttl, size = struct.unpack_from(">2HIH", data, off)
+        off += 10
+        target = _dns_read_name(data, off + 6)[0] if rtype == _DNS_SRV else None
+        answers.append((name, rtype, target))
+        off += size
+    return qid, bool(flags & 0x8000), questions, answers
+
+
+def _lan_interfaces():
+    """[(IPv4, netmask)] of the LAN interfaces that are up."""
+    stats = psutil.net_if_stats()
+    out = []
+    for name, addrs in psutil.net_if_addrs().items():
+        if name in stats and not stats[name].isup:
+            continue
+        for a in addrs:
+            if (a.family == socket.AF_INET and a.netmask
+                    and a.netmask != "255.255.255.255"
+                    and not a.address.startswith(("127.", "169.254."))):
+                out.append((a.address, a.netmask))
+    return out
+
+
+class Discovery(threading.Thread):
+    """Answers mDNS queries for this agent on every LAN interface.
+
+    One socket per interface, so each network is told the address that works
+    there. Never raises: without discovery the QR code and IP address still do.
+    """
+
+    RESCAN_SECONDS = 10.0   # notice Wi-Fi / cable / address changes
+    PROBE_SECONDS = 0.75    # listen for a same-named PC before announcing
+
+    def __init__(self, name, port, agent_id, bind_host="0.0.0.0", interfaces=None):
+        super().__init__(daemon=True, name="coregauge-discovery")
+        self.instance = name or "CoreGauge"
+        self.port = port
+        self.tag = agent_id.replace("-", "")[:8] or "agent"
+        self.host = (f"coregauge-{self.tag}", "local")  # ours alone: never clashes
+        self._bind_host = bind_host
+        self._interfaces = interfaces or _lan_interfaces
+        self._socks = {}  # (ip, netmask) -> socket
+        self._halt = threading.Event()
+        self._warned = False
+
+    # -- records ----------------------------------------------------------
+    def _service(self):
+        return (self.instance,) + _MDNS_SERVICE
+
+    def _records(self, ip):
+        """[(name, type, unique, ttl, rdata)] as seen from interface `ip`."""
+        svc = self._service()
+        return [
+            (_MDNS_SERVICE, _DNS_PTR, False, 4500, _dns_name(svc)),
+            (_MDNS_META, _DNS_PTR, False, 4500, _dns_name(_MDNS_SERVICE)),
+            (svc, _DNS_SRV, True, 120, struct.pack(">3H", 0, 0, self.port) + _dns_name(self.host)),
+            (svc, _DNS_TXT, True, 4500, b"\0"),
+            (self.host, _DNS_A, True, 120, socket.inet_aton(ip)),
+        ]
+
+    def _packet(self, records, extra=(), qid=0, question=b"", ttl=None):
+        """One response. `question` set = reply to a plain (non-mDNS) resolver,
+        which wants its question echoed, short TTLs and no cache-flush bit."""
+        out = struct.pack(">6H", qid, 0x8400, 1 if question else 0,
+                          len(records), 0, len(extra)) + question
+        for name, rtype, unique, rttl, rdata in list(records) + list(extra):
+            if ttl is not None:
+                rttl = ttl
+            elif question:
+                rttl = min(rttl, 10)
+            cls = 0x8001 if unique and not question else 1
+            out += _dns_name(name) + struct.pack(">2HIH", rtype, cls, rttl, len(rdata)) + rdata
+        return out
+
+    def _answer(self, sock, ip, data, src):
+        qid, is_response, questions, answers = _dns_parse(data)
+        ours = tuple(x.lower() for x in self._service())
+        if is_response:
+            # Another PC with the same name: tell the two apart by agent id.
+            if any(name == ours and rtype == _DNS_SRV and target != self.host
+                   for name, rtype, target in answers):
+                if not self.instance.endswith(f"({self.tag[:4]})"):
+                    if not self._probing:
+                        self._announce(ttl=0)  # withdraw the shared name
+                    self.instance = f"{self.instance[:50]} ({self.tag[:4]})"
+                    if not self._probing:
+                        self._announce()
+            return
+        if self._probing:
+            return
+        records = self._records(ip)
+        hits = [r for r in records
+                if any(name == tuple(x.lower() for x in r[0]) and qtype in (r[1], _DNS_ANY)
+                       for name, qtype, _u in questions)]
+        if not hits:
+            return
+        extra = [r for r in records[2:] if r not in hits] if hits != records[-1:] else []
+        if src[1] != _MDNS_ADDR[1]:
+            name, qtype, _u = questions[0]
+            echo = _dns_name(name) + struct.pack(">2H", qtype, 1)
+            sock.sendto(self._packet(hits, extra, qid, echo), src)
+        elif all(u for _n, _t, u in questions):
+            sock.sendto(self._packet(hits, extra), src)
+        else:
+            sock.sendto(self._packet(hits, extra), _MDNS_ADDR)
+
+    # -- sockets ----------------------------------------------------------
+    def _send_all(self, make):
+        for (ip, _mask), sock in list(self._socks.items()):
+            try:
+                sock.sendto(make(ip), _MDNS_ADDR)
+            except OSError:
+                pass  # interface going away: the next rescan drops it
+
+    def _announce(self, ttl=None):
+        self._send_all(lambda ip: self._packet(self._records(ip), ttl=ttl))
+
+    def _probe(self):
+        q = (struct.pack(">6H", 0, 0, 1, 0, 0, 0) + _dns_name(self._service())
+             + struct.pack(">2H", _DNS_ANY, 1))
+        self._send_all(lambda ip: q)
+
+    @staticmethod
+    def _open(ip):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            if sys.platform.startswith("linux"):
+                sock.setsockopt(socket.IPPROTO_IP, 49, 0)  # IP_MULTICAST_ALL off
+            sock.bind(("", _MDNS_ADDR[1]))
+            me = socket.inet_aton(ip)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                            socket.inet_aton(_MDNS_ADDR[0]) + me)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, me)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            sock.setblocking(False)
+            return sock
+        except OSError:
+            sock.close()
+            raise
+
+    def _rescan(self):
+        """Match sockets to the current interfaces; True when one was added."""
+        try:
+            want = {(ip, mask) for ip, mask in self._interfaces()
+                    if self._bind_host in ("0.0.0.0", "::", "", ip)}
+        except (OSError, ValueError):
+            return False
+        for key in set(self._socks) - want:
+            self._socks.pop(key).close()
+        added = False
+        for key in want - set(self._socks):
+            try:
+                self._socks[key] = self._open(key[0])
+                added = True
+            except OSError as e:
+                if not self._warned:
+                    self._warned = True
+                    log(f"discovery: cannot announce on {key[0]} ({e}) — "
+                        "pair with the QR code or IP address instead")
+        return added
+
+    @staticmethod
+    def _same_lan(src_ip, ip, mask):
+        a, b, m = (int.from_bytes(socket.inet_aton(x), "big") for x in (src_ip, ip, mask))
+        return a & m == b & m
+
+    def run(self):
+        self._probing = False
+        next_scan = announce_at = repeat_at = 0.0
+        while not self._halt.is_set():
+            now = time.monotonic()
+            if now >= next_scan:
+                next_scan = now + self.RESCAN_SECONDS
+                if self._rescan():
+                    self._probing, announce_at = True, now + self.PROBE_SECONDS
+                    self._probe()
+            if self._probing and now >= announce_at:
+                self._probing, repeat_at = False, now + 1.0
+                self._announce()
+            if repeat_at and now >= repeat_at:
+                repeat_at = 0.0
+                self._announce()  # RFC 6762 8.3: twice, in case one got lost
+            if not self._socks:
+                self._halt.wait(1.0)
+                continue
+            try:
+                ready = select.select(list(self._socks.values()), [], [], 0.25)[0]
+            except (OSError, ValueError):
+                next_scan = 0.0
+                self._halt.wait(0.25)
+                continue
+            for (ip, mask), sock in list(self._socks.items()):
+                if sock not in ready:
+                    continue
+                try:
+                    data, src = sock.recvfrom(9000)
+                    if self._same_lan(src[0], ip, mask):  # never answer off-link
+                        self._answer(sock, ip, data, src)
+                except (OSError, ValueError, IndexError, struct.error):
+                    continue  # malformed packet, or the interface went away
+        self._announce(ttl=0)  # goodbye: phones drop us at once
+        for sock in self._socks.values():
+            sock.close()
+        self._socks.clear()
+
+    def stop(self):
+        self._halt.set()
+        if self.is_alive():
+            self.join(2)
 
 
 # ---- Relay transport (CONTRACT: Obsidian Vault Shared/CoreGauge-Relay-Contract.md) ----
@@ -2694,6 +3011,8 @@ def _relay_http(base, method, path, headers, body=None):
             code, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         code, raw = e.code, e.read()
+    except http.client.HTTPException as e:  # not an OSError: would end the relay thread
+        raise ConnectionError(f"bad HTTP response from the relay ({type(e).__name__})") from e
     try:
         return code, json.loads(raw or b"{}")
     except ValueError:
@@ -2783,8 +3102,10 @@ class RelayClient(threading.Thread):
             f"Sec-WebSocket-Version: 13\r\nX-Agent-Id: {self.agent_id}\r\n"
             f"Authorization: Bearer {secret}\r\n\r\n").encode())
         resp = b""
-        while b"\r\n\r\n" not in resp and len(resp) < 8192:
-            chunk = sock.recv(1024)
+        # One byte at a time: the relay pushes its first frame right behind the
+        # 101 response, and reading past the blank line would swallow it.
+        while not resp.endswith(b"\r\n\r\n") and len(resp) < 8192:
+            chunk = sock.recv(1)
             if not chunk:
                 break
             resp += chunk
@@ -2821,7 +3142,6 @@ class RelayClient(threading.Thread):
                     if k in _RELAY_HDRS and isinstance(v, str)}
         except (ValueError, KeyError, TypeError, AttributeError):
             return
-        import http.client
         try:
             c = http.client.HTTPConnection(*self.local, timeout=5)
             c.request(method, path, body=(fr.get("body") or "").encode() if method == "POST" else None,
@@ -2831,6 +3151,8 @@ class RelayClient(threading.Thread):
             c.close()
         except (OSError, http.client.HTTPException):
             status, body = 504, json.dumps({"error": "agent_timeout"})
+        except (ValueError, AttributeError):  # unencodable path/header, non-string body
+            status, body = 400, json.dumps({"error": "bad request"})
         try:
             with self._wlock:
                 _ws_send(sock, 1, json.dumps({"id": rid, "status": status, "body": body}).encode())
@@ -3069,12 +3391,18 @@ def main(argv=None):
         relay = RelayClient(config, agent_id)
         server.relay = relay  # /health advertises relay state via this
         relay.start()
+    discovery = None
+    if config.get("discoveryEnabled"):
+        discovery = Discovery(socket.gethostname(), int(config["port"]), agent_id, bind_host)
+        discovery.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         log("shutting down")
         if relay:
             relay.stop()
+        if discovery:
+            discovery.stop()
         server.shutdown()
     return 0
 

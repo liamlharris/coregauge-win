@@ -10,6 +10,7 @@ unattended. Two parts:
        `global child` in main() makes handle_stop read None and hang).
     B. graceful stop while in standby (no child ever spawned) -> main() must
        return cleanly (no UnboundLocalError in the final cleanup).
+    C. stop signal during the port probe -> no agent may be spawned after it.
 
   RESTART-CHAIN (slow ~22s, run with --restart) - launches the REAL supervisor
   in a temp dir against a FAKE agent that crashes every ~1.2s; asserts it is
@@ -146,6 +147,27 @@ def run_stop_tests():
                     "returned=%s exc=%s" % (not th2.is_alive(),
                                             repr(err2.get("e")) if "e" in err2 else None)))
     shutil.rmtree(tmp2, ignore_errors=True)
+
+    # Test C: the stop signal lands while the port is being probed -> no spawn
+    mod3, tmp3 = _load_sup()
+    spawned = []
+
+    def probe_then_stop(port):
+        mod3.handle_stop(0, None)
+        return False
+
+    mod3.signal = _SignalShim()
+    mod3.port_serving = probe_then_stop
+    fake3 = _FakeChild()
+    mod3.subprocess = _SubprocessShim(fake3)
+    mod3.subprocess.Popen = lambda *a, **k: spawned.append(1) or fake3
+    th3 = threading.Thread(target=mod3.main, daemon=True)
+    th3.start()
+    th3.join(timeout=4)
+    results.append(("C stop during the port probe never spawns an agent",
+                    not spawned and not th3.is_alive(),
+                    "spawned=%d returned=%s" % (len(spawned), not th3.is_alive())))
+    shutil.rmtree(tmp3, ignore_errors=True)
     return results
 
 
@@ -179,7 +201,7 @@ def run_restart_test():
     ok = (len(starts) >= 3 and len(intervals) >= 2
           and intervals[1] > intervals[0])
     detail = "starts=%d intervals=%s" % (len(starts), intervals)
-    return [("C crash -> restart with increasing backoff", ok, detail)]
+    return [("D crash -> restart with increasing backoff", ok, detail)]
 
 
 def main():
