@@ -300,6 +300,8 @@ export component AppWindow inherits Window {
     // "" hides the relay pill (agent offline or no relay).
     in property <string> relay-text: "";
     in property <bool> relay-on: false;
+    /// This PC has Premium, so don't suggest it.
+    in property <bool> premium-active: false;
     in property <string> agent-url: "";
 
     in property <string> cpu-value: "—";
@@ -827,43 +829,57 @@ export component AppWindow inherits Window {
                         border-radius: 16px;
                         border-width: 1px;
                         border-color: root.pal-card-border;
-                        HorizontalBox {
+                        HorizontalLayout {
                             padding: 10px;
                             spacing: 10px;
-                            Rectangle {
-                                width: 32px;
-                                height: 32px;
-                                border-radius: 16px;
-                                background: row.badge-color.with-alpha(0.18);
-                                Text { text: row.badge-letter; color: row.badge-color; font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 16px;
+                                    background: row.badge-color.with-alpha(0.18);
+                                    Text { text: row.badge-letter; color: row.badge-color; font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
                             }
-                            VerticalBox {
-                                horizontal-stretch: 3;
-                                spacing: 1px;
-                                HorizontalBox {
+                            // Plain layouts: a *Box would add its own padding and push the name off the PID line.
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                HorizontalLayout {
                                     spacing: 6px;
                                     alignment: start;
-                                    Text { text: row.name; color: root.pal-text; font-size: 13px; font-weight: 600; overflow: elide; }
-                                    if !row.can-kill : Rectangle {
-                                        width: 30px;
-                                        height: 16px;
-                                        border-radius: 8px;
-                                        background: root.pal-track;
-                                        Text { text: "SYS"; color: root.pal-text-2; font-size: 9px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: row.name; color: root.pal-text; font-size: 13px; font-weight: 600; min-width: 0px; overflow: elide; }
+                                    if !row.can-kill : VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 30px;
+                                            height: 16px;
+                                            border-radius: 8px;
+                                            background: root.pal-track;
+                                            Text { text: "SYS"; color: root.pal-text-2; font-size: 9px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
                                     }
                                 }
                                 Text { text: "PID " + row.pid; color: root.pal-text-2; font-size: 10px; }
                             }
-                            Text { text: row.cpu; color: root.pal-cpu; font-size: 12px; font-weight: 700; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
-                            Text { text: row.mem; color: root.pal-mem; font-size: 12px; font-weight: 700; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
-                            if row.gpu != "" : Text { text: row.gpu; color: root.pal-gpu; font-size: 12px; font-weight: 700; horizontal-stretch: 1; horizontal-alignment: end; vertical-alignment: center; }
-                            if row.can-kill : Rectangle {
-                                width: 28px;
-                                height: 28px;
-                                border-radius: 14px;
-                                background: root.pal-danger.with-alpha(0.16);
-                                TouchArea { clicked => { root.kill-requested(row.pid, row.name); } }
-                                Text { text: "×"; color: root.pal-danger; font-size: 15px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+                            // Fixed columns, so CPU and memory line up from row to row. GPU comes first because not every row has it.
+                            if row.gpu != "" : Text { text: row.gpu; color: root.pal-gpu; font-size: 12px; font-weight: 700; width: 48px; horizontal-alignment: end; vertical-alignment: center; }
+                            Text { text: row.cpu; color: root.pal-cpu; font-size: 12px; font-weight: 700; width: 48px; horizontal-alignment: end; vertical-alignment: center; }
+                            Text { text: row.mem; color: root.pal-mem; font-size: 12px; font-weight: 700; width: 64px; horizontal-alignment: end; vertical-alignment: center; }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    if row.can-kill : Rectangle {
+                                        border-radius: 14px;
+                                        background: root.pal-danger.with-alpha(0.16);
+                                        TouchArea { clicked => { root.kill-requested(row.pid, row.name); } }
+                                        Text { text: "×"; color: root.pal-danger; font-size: 15px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
                             }
                         }
                     }
@@ -875,6 +891,7 @@ export component AppWindow inherits Window {
         if root.active-tab == 2 && root.power-enabled : VerticalBox {
             vertical-stretch: 1;
             alignment: center;
+            spacing: 12px;
             Rectangle {
                 background: root.pal-card;
                 border-radius: 20px;
@@ -905,6 +922,18 @@ export component AppWindow inherits Window {
                         }
                     }
                     Button { text: "Cancel pending power action"; clicked => { root.power-action-requested("cancel"); } }
+                }
+            }
+            if !root.premium-active : Rectangle {
+                background: root.pal-card;
+                border-radius: 20px;
+                border-width: 1px;
+                border-color: root.pal-card-border;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 4px;
+                    Text { text: "Looking for premium?"; font-size: 15px; font-weight: 700; color: root.pal-text; }
+                    Text { text: "Open the mobile app to upgrade to premium."; color: root.pal-text-2; font-size: 12px; wrap: word-wrap; }
                 }
             }
         }

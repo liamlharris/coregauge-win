@@ -4,8 +4,8 @@ Unified Windows Host + Client package combining the [CoreGauge monitoring agent]
 
 ## Quick start (Host + Client PC)
 
-1. Run `CoreGauge.exe` from the packaged folder (next to `PulseAgent.exe` or `pulse-agent/`), or anywhere on a machine that can reach a remote agent over the LAN.
-2. When running in local mode (the default), if `127.0.0.1:<port>/health` is not already reachable, `CoreGauge.exe` automatically starts a sibling `PulseAgent.exe` or `pulse-agent/supervise_agent.py` detached in the background (`CREATE_NO_WINDOW`).
+1. Run `CoreGauge.exe` from the packaged folder (next to `CoreGaugeAgent.exe` or `pulse-agent/`), or anywhere on a machine that can reach a remote agent over the LAN.
+2. When running in local mode (the default), if `127.0.0.1:<port>/health` is not already reachable, `CoreGauge.exe` automatically starts a sibling `CoreGaugeAgent.exe` or `pulse-agent/supervise_agent.py` detached in the background (`CREATE_NO_WINDOW`).
 3. It auto-discovers the agent config in priority order (stopping at the first parseable match):
 
    | Priority | Location |
@@ -18,7 +18,7 @@ Unified Windows Host + Client package combining the [CoreGauge monitoring agent]
    | default | `127.0.0.1:8770` |
 
 4. To monitor another PC instead, open **Setup** in the app, enable **Monitor another PC**, enter host/port/token, and click **Test connection** before saving. The token field never shows the saved secret — leave it empty to keep the current token, or type a new one to replace it.
-5. Remote access (away from the LAN): pair a phone through the relay with `PulseAgent.exe --relay-pair` (or `python agent.py --relay-pair`) — it prints a 4-digit code and a pairing link/QR. `--relay-devices` lists paired devices; `--relay-revoke <id>` revokes one. Details in [pulse-agent/README.md](pulse-agent/README.md).
+5. Remote access (away from the LAN): pair a phone through the relay with `CoreGaugeAgent.exe --relay-pair` (or `python agent.py --relay-pair`) — it prints a 4-digit code and a pairing link/QR. `--relay-devices` lists paired devices; `--relay-revoke <id>` revokes one. Details in [pulse-agent/README.md](pulse-agent/README.md).
 6. Optional: enable **Start with Windows** in Setup (per-user HKCU Run key, no admin needed).
 
 ## Features
@@ -44,7 +44,7 @@ Release profile: lto, codegen-units=1, strip, panic=abort. Debug builds work too
 
 ## Unified 2-in-1 packaging
 
-`tools\package-client.ps1` builds the release exe and stages the unified 2-in-1 Windows Host+Client bundle in `dist\` — `CoreGauge.exe` + `pulse-agent/` host runtime (plus `PulseAgent.exe` if built in `pulse-agent\dist\`) + client README + example remote-agent override config:
+`tools\package-client.ps1` builds the release exe and stages the unified 2-in-1 Windows Host+Client bundle in `dist\` — `CoreGauge.exe` + `pulse-agent/` host runtime (plus `CoreGaugeAgent.exe` if built in `pulse-agent\dist\`) + client README + example remote-agent override config:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\package-client.ps1                # build + pack 2-in-1 bundle
@@ -60,7 +60,7 @@ See [packaging/msix/README.md](packaging/msix/README.md).
 
 ## Installer
 
-`CoreGauge-Setup.exe` installs the app and agent for the current user in `%LOCALAPPDATA%\Programs\CoreGauge` (no admin; the agent asks once for its firewall rule on first run). On a first install it stops a running portable copy and takes over its token and pairings. Uninstalling removes settings, token and history, but not the firewall rules, which would need admin.
+`CoreGauge-Setup.exe` installs the app and agent for the current user in `%LOCALAPPDATA%\Programs\CoreGauge` (no admin; the agent asks once for its firewall rule on first run). On a first install it stops an older copy (portable or run from source with Python) and takes over its token and pairings. It cannot see a copy running as administrator; the app then says another copy is running. Uninstalling removes settings, token and history, but not the firewall rules, which would need admin.
 
 The **Installer** workflow builds it, then installs, updates and uninstalls it on a clean Windows machine. Sources: `packaging/installer/`.
 

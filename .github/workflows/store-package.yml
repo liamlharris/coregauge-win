@@ -9,7 +9,7 @@ on:
       - ".github/workflows/store-package.yml"
       - "packaging/**"
       - "pulse-agent/*.py"
-      - "pulse-agent/PulseAgentStore.spec"
+      - "pulse-agent/CoreGaugeAgentStore.spec"
       - "src/**"
       - "ui/**"
       - "Cargo.*"
@@ -44,7 +44,7 @@ jobs:
         working-directory: pulse-agent
         run: |
           python -m pip install --quiet -r ../packaging/msix/requirements.txt
-          python -m PyInstaller --noconfirm PulseAgentStore.spec
+          python -m PyInstaller --noconfirm CoreGaugeAgentStore.spec
       - name: Build the package
         run: |
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" |

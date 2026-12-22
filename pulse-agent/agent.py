@@ -643,7 +643,17 @@ def log(msg: str) -> None:
         pass
 
 
+# Two threads load the config on startup. Unguarded on a first run, each made
+# its own token, and the agent then refused the one saved in config.json.
+_config_lock = threading.Lock()
+
+
 def load_config(path: str = CONFIG_PATH) -> dict:
+    with _config_lock:
+        return _load_config(path)
+
+
+def _load_config(path: str) -> dict:
     """Load config; generate a token if none is set.
 
     Preservation rule: an existing-but-unreadable config.json is NEVER

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the Microsoft Store package (CoreGauge_<version>_x64.msix).
 
-Needs identity.json filled in, a release CoreGauge.exe, the agent built with PulseAgentStore.spec, and
+Needs identity.json filled in, a release CoreGauge.exe, the agent built with CoreGaugeAgentStore.spec, and
 the Windows SDK tools (makepri.exe, makeappx.exe). See README.md. The result
 is unsigned on purpose: the Store signs it after certification.
 """
@@ -26,7 +26,7 @@ def cargo_version() -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exe", type=Path, default=ROOT / "target/release/CoreGauge.exe")
-    ap.add_argument("--agent-dir", type=Path, default=ROOT / "pulse-agent/dist/PulseAgent")
+    ap.add_argument("--agent-dir", type=Path, default=ROOT / "pulse-agent/dist/CoreGaugeAgent")
     ap.add_argument("--sdk-bin", type=Path, required=True, help="folder with makeappx.exe and makepri.exe")
     ap.add_argument("--runner", default="", help="command prefix for the SDK tools (e.g. wine)")
     ap.add_argument("--out", type=Path, default=ROOT / "dist")
@@ -36,7 +36,7 @@ def main() -> None:
     identity = json.loads((HERE / "identity.json").read_text(encoding="utf-8"))
     if "PLACEHOLDER" in str(identity):
         print("WARNING: identity.json still has placeholders; Partner Center will reject this package")
-    for needed in (args.exe, args.agent_dir / "PulseAgent.exe"):
+    for needed in (args.exe, args.agent_dir / "CoreGaugeAgent.exe"):
         if not needed.is_file():
             ap.error(f"missing {needed}")
     if b"vcruntime140" in args.exe.read_bytes().lower():

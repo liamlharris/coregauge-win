@@ -350,7 +350,7 @@ fn main() {
             let mut last_ok = false;
             let mut last_premium: Option<Premium> = None;
             loop {
-                let (host, port, token, poll_ms) = {
+                let (remote, host, port, token, poll_ms) = {
                     let mut s = settings.lock().unwrap();
                     // Local mode: re-read the agent config whenever we are not
                     // connected, so a regenerated agent token is picked up (no 401 loop).
@@ -362,6 +362,7 @@ fn main() {
                         }
                     }
                     (
+                        s.remote,
                         s.host.clone(),
                         s.port,
                         s.token.clone(),
@@ -397,7 +398,13 @@ fn main() {
                         }
                         Err(e) => {
                             sh.connected = false;
-                            sh.last_error = e;
+                            // The token comes from our own agent's config, so a
+                            // refusal means some other copy holds the port.
+                            sh.last_error = if !remote && e.contains("(401)") {
+                                "Another copy is running. Close it, then reopen CoreGauge.".into()
+                            } else {
+                                e
+                            };
                         }
                     }
                 }
@@ -990,6 +997,10 @@ fn main() {
             set_str_if_changed!(ui, get_relay_text, set_relay_text, relay_text);
             if ui.get_relay_on() != relay_ok {
                 ui.set_relay_on(relay_ok);
+            }
+            let has_premium = has_premium(sh.premium.as_ref());
+            if ui.get_premium_active() != has_premium {
+                ui.set_premium_active(has_premium);
             }
             if !sh.connected {
                 set_str_if_changed!(ui, get_conn_state, set_conn_state, "PC offline");
@@ -1752,7 +1763,7 @@ fn local_conn_defaults() -> (u16, String) {
 }
 
 /// In local mode, if 127.0.0.1:<port>/health is unreachable, look for a
-/// sibling PulseAgent.exe or pulse-agent/supervise_agent.py and spawn it
+/// sibling CoreGaugeAgent.exe or pulse-agent/supervise_agent.py and spawn it
 /// detached with CREATE_NO_WINDOW so PulseWin acts as a unified 2-in-1 app.
 fn ensure_local_host_running(host: &str, port: u16, token: &str) {
     if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
@@ -1769,9 +1780,12 @@ fn ensure_local_host_running(host: &str, port: u16, token: &str) {
     let mut py_cands = Vec::new();
     let mut base = dir;
     for _ in 0..3 {
-        exe_cands.push(base.join("PulseAgent.exe"));
-        exe_cands.push(base.join("pulse-agent").join("PulseAgent.exe"));
-        exe_cands.push(base.join("..").join("PulseAgent").join("PulseAgent.exe"));
+        // PulseAgent.exe: the agent's name before 1.1.1.
+        for name in ["CoreGaugeAgent.exe", "PulseAgent.exe"] {
+            exe_cands.push(base.join(name));
+            exe_cands.push(base.join("pulse-agent").join(name));
+            exe_cands.push(base.join("..").join("PulseAgent").join(name));
+        }
         py_cands.push(base.join("pulse-agent").join("supervise_agent.py"));
         py_cands.push(base.join("..").join("PulseAgent").join("supervise_agent.py"));
         base = base.join("..");
@@ -2051,6 +2065,10 @@ fn probe_power() {
     }
 }
 
+fn has_premium(premium: Option<&Premium>) -> bool {
+    premium.is_some_and(|p| p.mode == "enforced" && p.entitled)
+}
+
 /// Relay pill text + green/amber. Premium wording only once the relay
 /// enforces it; in stub mode (free testing) the pill stays "Relay on".
 fn relay_pill(connected: Option<bool>, premium: Option<&Premium>) -> (&'static str, bool) {
@@ -2088,6 +2106,14 @@ mod tests {
 
     fn prem(mode: &str, entitled: bool) -> Premium {
         Premium { mode: mode.into(), entitled, expires: None }
+    }
+
+    #[test]
+    fn premium_card_hides_only_for_paid_premium() {
+        assert!(has_premium(Some(&prem("enforced", true))));
+        assert!(!has_premium(Some(&prem("enforced", false))));
+        assert!(!has_premium(Some(&prem("stub", true))), "free testing is not a purchase");
+        assert!(!has_premium(None));
     }
 
     #[test]

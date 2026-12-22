@@ -13,7 +13,7 @@ on:
       - "packaging/installer/**"
       - "packaging/msix/requirements.txt"
       - "pulse-agent/*.py"
-      - "pulse-agent/PulseAgentStore.spec"
+      - "pulse-agent/CoreGaugeAgentStore.spec"
       - "src/**"
       - "ui/**"
       - "build.rs"
@@ -77,7 +77,7 @@ jobs:
         working-directory: pulse-agent
         run: |
           python -m pip install --quiet -r ../packaging/msix/requirements.txt
-          python -m PyInstaller --noconfirm PulseAgentStore.spec
+          python -m PyInstaller --noconfirm CoreGaugeAgentStore.spec
       - name: Build the installers
         run: |
           $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
@@ -87,7 +87,7 @@ jobs:
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           foreach ($b in @(@('current', $version, 'dist'), @('newer', $env:NEWER_VERSION, 'newer'))) {
             & $iscc /Qp "/DAppVersion=$($b[1])" "/DAppExe=$PWD\apps\app-$($b[0])\CoreGauge.exe" `
-              "/DAgentDir=$PWD\pulse-agent\dist\PulseAgent" "/O$PWD\$($b[2])" packaging\installer\CoreGauge.iss
+              "/DAgentDir=$PWD\pulse-agent\dist\CoreGaugeAgent" "/O$PWD\$($b[2])" packaging\installer\CoreGauge.iss
             if ($LASTEXITCODE) { throw 'Inno Setup failed' }
           }
           $hash = (Get-FileHash dist\CoreGauge-Setup.exe -Algorithm SHA256).Hash.ToLower()

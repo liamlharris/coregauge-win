@@ -1,5 +1,5 @@
 ; CoreGauge-Setup.exe: per-user installer (no admin), also used for self-updates.
-; Needs /DAppVersion=x.y.z /DAppExe=<CoreGauge.exe> /DAgentDir=<folder with PulseAgent.exe>.
+; Needs /DAppVersion=x.y.z /DAppExe=<CoreGauge.exe> /DAgentDir=<folder with CoreGaugeAgent.exe>.
 ; src/update.rs runs it with /VERYSILENT /RELAUNCH=window|tray.
 #define Root AddBackslash(SourcePath) + "..\.."
 
@@ -38,6 +38,8 @@ Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked; C
 [InstallDelete]
 ; Modules a newer agent no longer ships must not linger.
 Type: filesandordirs; Name: "{app}\pulse-agent\_internal"
+; The agent's name before 1.1.1.
+Type: files; Name: "{app}\pulse-agent\PulseAgent.exe"
 
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -84,7 +86,7 @@ begin
   Result := WizardSilent and (CompareText(ExpandConstant('{param:RELAUNCH|}'), Mode) = 0);
 end;
 
-{ Keep the token and pairings of an older portable copy, so phones stay paired. }
+{ Keep the token and pairings of an older copy, so phones stay paired. }
 procedure AdoptPairing(OldDir: String);
 var
   NewDir: String;
@@ -96,6 +98,76 @@ begin
   CopyFile(OldDir + '\config.json', NewDir + '\config.json', True);
   CopyFile(OldDir + '\agent_id.json', NewDir + '\agent_id.json', True);
   CopyFile(OldDir + '\relay_secret.json', NewDir + '\relay_secret.json', True);
+end;
+
+{ Folder of our agent when Command runs it from source with Python, else ''. }
+function SourceAgentDir(Command: String): String;
+var
+  P: Integer;
+  Separator, Script, Name: String;
+  Code: AnsiString;
+begin
+  Result := '';
+  P := Pos('agent.py', Lowercase(Command));
+  if P = 0 then
+    exit;
+  Script := Copy(Command, 1, P + 7);
+  if Copy(Command, P + 8, 1) = '"' then
+    Separator := '"'
+  else
+    Separator := ' ';
+  while Pos(Separator, Script) > 0 do
+    Delete(Script, 1, Pos(Separator, Script));
+  Name := Lowercase(ExtractFileName(Script));
+  if (Pos(':\', Script) <> 2) or ((Name <> 'agent.py') and (Name <> 'supervise_agent.py')) then
+    exit;
+  { Other programs have an agent.py too. }
+  if LoadStringFromFile(ExtractFileDir(Script) + '\agent.py', Code) and (Pos('class PulseServer', String(Code)) > 0) then
+    Result := ExtractFileDir(Script);
+end;
+
+{ Stop Windows from starting the old copy at sign-in, where it would take the
+  port first and never be updated. Its script moves to the old copy's folder. }
+procedure DisableOldAutostart(OldDir: String);
+var
+  Script: String;
+  Text: AnsiString;
+  Code: Integer;
+begin
+  Script := ExpandConstant('{userstartup}\PulseAgent.vbs');
+  if LoadStringFromFile(Script, Text) and (Pos(Lowercase(OldDir + '\'), Lowercase(String(Text))) > 0) then
+    RenameFile(Script, OldDir + '\PulseAgent.vbs.old');
+  { Set up by FIX_FIREWALL.bat; does nothing when there is no such task. }
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "PulseAgentSupervisor" /DISABLE', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+{ Stop copies of the agent run with Python, supervisor included. }
+function StopSourceAgents(Wmi: Variant): Integer;
+var
+  Found, Proc: Variant;
+  I, Count: Integer;
+  Dir: String;
+begin
+  Result := 0;
+  Found := Wmi.ExecQuery('SELECT * FROM Win32_Process WHERE Name LIKE ''python%''');
+  Count := Found.Count;
+  for I := 0 to Count - 1 do
+  begin
+    Proc := Found.ItemIndex(I);
+    if VarIsNull(Proc.CommandLine) then
+      continue;
+    Dir := SourceAgentDir(Proc.CommandLine);
+    if Dir = '' then
+      continue;
+    AdoptPairing(Dir);
+    DisableOldAutostart(Dir);
+    Result := Result + 1;
+    try
+      Proc.Terminate(0);
+    except
+      Log('Already gone: agent in ' + Dir);
+    end;
+  end;
 end;
 
 { Stop CoreGauge and its agent. Returns how many were still running.
@@ -110,8 +182,10 @@ begin
   Result := 0;
   Locator := CreateOleObject('WbemScripting.SWbemLocator');
   Wmi := Locator.ConnectServer('.', 'root\cimv2');
-  Found := Wmi.ExecQuery('SELECT * FROM Win32_Process WHERE Name=''CoreGauge.exe'' OR Name=''PulseAgent.exe''');
+  Found := Wmi.ExecQuery('SELECT * FROM Win32_Process WHERE Name=''CoreGauge.exe'' OR Name=''CoreGaugeAgent.exe'' OR Name=''PulseAgent.exe''');
   Count := Found.Count;
+  if Everywhere then
+    Result := StopSourceAgents(Wmi);
   for I := 0 to Count - 1 do
   begin
     Proc := Found.ItemIndex(I);
@@ -124,7 +198,7 @@ begin
     begin
       if not Everywhere then
         continue;
-      if CompareText(ExtractFileName(Path), 'PulseAgent.exe') = 0 then
+      if CompareText(ExtractFileName(Path), 'CoreGauge.exe') <> 0 then
         AdoptPairing(ExtractFileDir(Path));
     end;
     Result := Result + 1;
