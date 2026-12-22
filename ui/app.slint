@@ -300,6 +300,8 @@ export component AppWindow inherits Window {
     // "" hides the relay pill (agent offline or no relay).
     in property <string> relay-text: "";
     in property <bool> relay-on: false;
+    /// This PC has Premium, so don't suggest it.
+    in property <bool> premium-active: false;
     in property <string> agent-url: "";
 
     in property <string> cpu-value: "—";
@@ -889,6 +891,7 @@ export component AppWindow inherits Window {
         if root.active-tab == 2 && root.power-enabled : VerticalBox {
             vertical-stretch: 1;
             alignment: center;
+            spacing: 12px;
             Rectangle {
                 background: root.pal-card;
                 border-radius: 20px;
@@ -919,6 +922,18 @@ export component AppWindow inherits Window {
                         }
                     }
                     Button { text: "Cancel pending power action"; clicked => { root.power-action-requested("cancel"); } }
+                }
+            }
+            if !root.premium-active : Rectangle {
+                background: root.pal-card;
+                border-radius: 20px;
+                border-width: 1px;
+                border-color: root.pal-card-border;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 4px;
+                    Text { text: "Looking for premium?"; font-size: 15px; font-weight: 700; color: root.pal-text; }
+                    Text { text: "Open the mobile app to upgrade to premium."; color: root.pal-text-2; font-size: 12px; wrap: word-wrap; }
                 }
             }
         }

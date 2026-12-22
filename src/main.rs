@@ -998,6 +998,10 @@ fn main() {
             if ui.get_relay_on() != relay_ok {
                 ui.set_relay_on(relay_ok);
             }
+            let has_premium = has_premium(sh.premium.as_ref());
+            if ui.get_premium_active() != has_premium {
+                ui.set_premium_active(has_premium);
+            }
             if !sh.connected {
                 set_str_if_changed!(ui, get_conn_state, set_conn_state, "PC offline");
                 if ui.get_connected() {
@@ -2061,6 +2065,10 @@ fn probe_power() {
     }
 }
 
+fn has_premium(premium: Option<&Premium>) -> bool {
+    premium.is_some_and(|p| p.mode == "enforced" && p.entitled)
+}
+
 /// Relay pill text + green/amber. Premium wording only once the relay
 /// enforces it; in stub mode (free testing) the pill stays "Relay on".
 fn relay_pill(connected: Option<bool>, premium: Option<&Premium>) -> (&'static str, bool) {
@@ -2098,6 +2106,14 @@ mod tests {
 
     fn prem(mode: &str, entitled: bool) -> Premium {
         Premium { mode: mode.into(), entitled, expires: None }
+    }
+
+    #[test]
+    fn premium_card_hides_only_for_paid_premium() {
+        assert!(has_premium(Some(&prem("enforced", true))));
+        assert!(!has_premium(Some(&prem("enforced", false))));
+        assert!(!has_premium(Some(&prem("stub", true))), "free testing is not a purchase");
+        assert!(!has_premium(None));
     }
 
     #[test]
