@@ -60,7 +60,7 @@ See [packaging/msix/README.md](packaging/msix/README.md).
 
 ## Installer
 
-`CoreGauge-Setup.exe` installs the app and agent for the current user in `%LOCALAPPDATA%\Programs\CoreGauge` (no admin; the agent asks once for its firewall rule on first run). On a first install it stops a running portable copy and takes over its token and pairings. Uninstalling removes settings, token and history, but not the firewall rules, which would need admin.
+`CoreGauge-Setup.exe` installs the app and agent for the current user in `%LOCALAPPDATA%\Programs\CoreGauge` (no admin; the agent asks once for its firewall rule on first run). On a first install it stops an older copy (portable or run from source with Python) and takes over its token and pairings. It cannot see a copy running as administrator; the app then says another copy is running. Uninstalling removes settings, token and history, but not the firewall rules, which would need admin.
 
 The **Installer** workflow builds it, then installs, updates and uninstalls it on a clean Windows machine. Sources: `packaging/installer/`.
 

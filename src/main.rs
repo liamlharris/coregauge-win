@@ -350,7 +350,7 @@ fn main() {
             let mut last_ok = false;
             let mut last_premium: Option<Premium> = None;
             loop {
-                let (host, port, token, poll_ms) = {
+                let (remote, host, port, token, poll_ms) = {
                     let mut s = settings.lock().unwrap();
                     // Local mode: re-read the agent config whenever we are not
                     // connected, so a regenerated agent token is picked up (no 401 loop).
@@ -362,6 +362,7 @@ fn main() {
                         }
                     }
                     (
+                        s.remote,
                         s.host.clone(),
                         s.port,
                         s.token.clone(),
@@ -397,7 +398,13 @@ fn main() {
                         }
                         Err(e) => {
                             sh.connected = false;
-                            sh.last_error = e;
+                            // The token comes from our own agent's config, so a
+                            // refusal means some other copy holds the port.
+                            sh.last_error = if !remote && e.contains("(401)") {
+                                "Another copy is running. Close it, then reopen CoreGauge.".into()
+                            } else {
+                                e
+                            };
                         }
                     }
                 }

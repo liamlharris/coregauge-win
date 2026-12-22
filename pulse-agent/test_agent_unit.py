@@ -301,6 +301,23 @@ try:
     os.remove(bom_cfg)
     check("BOM config is read", (cfg_bom["token"], cfg_bom["port"]) == ("bom-token", 9123))
 
+    # 8b. First run loads the config from two threads; both must end up with
+    # the token that was saved, or the agent refuses the app.
+    race_cfg = os.path.join(_tmpdir, "race.json")
+    agree = True
+    for _ in range(100):
+        got = []
+        threads = [threading.Thread(target=lambda: got.append(agent.load_config(race_cfg)["token"]))
+                   for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        with open(race_cfg, encoding="utf-8") as f:
+            agree = agree and got == [json.load(f)["token"]] * 2
+        os.remove(race_cfg)
+    check("simultaneous first loads share one saved token", agree)
+
     # 9. Localized console output that the default codec rejects must not
     # break /power or the first-run firewall check (0x81 = u-umlaut in cp850,
     # undefined in cp1252 and invalid UTF-8).
