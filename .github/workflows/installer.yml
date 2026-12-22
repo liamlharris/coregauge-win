@@ -1,0 +1,126 @@
+name: Installer
+
+# Builds CoreGauge-Setup.exe and, on a clean Windows machine, installs it, lets
+# it update itself and uninstalls it. Pushing a tag vX.Y.Z also publishes the
+# installer as a release, which installed copies then pick up by themselves.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/installer.yml"
+      - "packaging/installer/**"
+      - "packaging/msix/requirements.txt"
+      - "pulse-agent/*.py"
+      - "pulse-agent/PulseAgentStore.spec"
+      - "src/**"
+      - "ui/**"
+      - "build.rs"
+      - "Cargo.*"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  NEWER_VERSION: "99.0.0"   # stand-in for the next release in the update test
+
+jobs:
+  unit-tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+
+  app:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        build: [current, newer]
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"   # no Visual C++ runtime needed on the PC
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pretend to be the next version
+        if: matrix.build == 'newer'
+        run: |
+          foreach ($f in 'Cargo.toml', 'Cargo.lock') {
+            $text = Get-Content $f -Raw
+            [regex]::new('(name = "CoreGauge"\r?\nversion = ")[^"]+').Replace($text, "`${1}$env:NEWER_VERSION", 1) |
+              Set-Content $f -NoNewline
+          }
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.build }}
+          path: target/release/CoreGauge.exe
+
+  installer:
+    needs: app
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: apps
+      - name: Build the agent
+        working-directory: pulse-agent
+        run: |
+          python -m pip install --quiet -r ../packaging/msix/requirements.txt
+          python -m PyInstaller --noconfirm PulseAgentStore.spec
+      - name: Build the installers
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($env:GITHUB_REF -like 'refs/tags/*' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml"
+          }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          foreach ($b in @(@('current', $version, 'dist'), @('newer', $env:NEWER_VERSION, 'newer'))) {
+            & $iscc /Qp "/DAppVersion=$($b[1])" "/DAppExe=$PWD\apps\app-$($b[0])\CoreGauge.exe" `
+              "/DAgentDir=$PWD\pulse-agent\dist\PulseAgent" "/O$PWD\$($b[2])" packaging\installer\CoreGauge.iss
+            if ($LASTEXITCODE) { throw 'Inno Setup failed' }
+          }
+          $hash = (Get-FileHash dist\CoreGauge-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  CoreGauge-Setup.exe`n" | Set-Content dist\SHA256SUMS -NoNewline -Encoding ascii
+      - name: Install, update and uninstall it
+        run: |
+          packaging/installer/test_installer.ps1 -Setup dist\CoreGauge-Setup.exe `
+            -NewerSetup newer\CoreGauge-Setup.exe -NewerVersion $env:NEWER_VERSION -Shot "$PWD\installed.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installer
+          path: dist/*
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot
+          path: installed.png
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [unit-tests, installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/CoreGauge-Setup.exe dist/SHA256SUMS -R "$GITHUB_REPOSITORY" --verify-tag --title "CoreGauge ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

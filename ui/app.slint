@@ -366,6 +366,9 @@ export component AppWindow inherits Window {
     in property <string> app-version: "v1.0.0";
     /// Microsoft Store install: the Store updates the app, so hide our own check.
     in property <bool> store-install: false;
+    /// Installed by CoreGauge-Setup.exe: updates install themselves unless turned off.
+    in property <bool> self-updating: false;
+    in-out property <bool> cfg-auto-update: true;
 
     callback save-setup();
     callback test-connection();
@@ -1046,6 +1049,13 @@ export component AppWindow inherits Window {
                                     Switch { checked <=> root.cfg-start-with-windows; }
                                 }
                                 Text { text: "Launch CoreGauge automatically when you sign in (per-user, no admin needed)."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                if root.self-updating : HorizontalBox {
+                                    spacing: 8px;
+                                    Text { text: "Update automatically"; color: root.pal-text-2; font-size: 12px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Switch { checked <=> root.cfg-auto-update; }
+                                }
+                                if root.self-updating : Text { text: "Installs new versions in the background and restarts CoreGauge."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
                                 HorizontalBox {
                                     spacing: 8px;
                                     Text { text: "CoreGauge " + root.app-version; color: root.pal-text-2; font-size: 12px; }

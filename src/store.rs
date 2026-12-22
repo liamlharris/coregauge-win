@@ -87,12 +87,12 @@ pub fn set_startup(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Store installs are launched from Start, where a second click means "show me
+/// Installed copies are launched from Start, where a second click means "show me
 /// the window" (closing only hides to the tray). Returns false when another
 /// instance is already running; that instance has then been asked to show.
 /// `show` runs on a background thread each time a later launch asks for it.
 pub fn claim_single_instance(show: impl Fn() + Send + 'static) -> bool {
-    if !is_packaged() {
+    if !is_packaged() && !crate::update::is_installed() {
         return true;
     }
     // SAFETY: plain Win32 calls on a handle this function owns.
