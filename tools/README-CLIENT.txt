@@ -39,7 +39,7 @@ and PC power controls — everything is served by the CoreGauge agent on the PC.
   `pulsewin.example.json` to `coregauge.json` next to the exe and fill in the
   host/port. Do **not** place a `coregauge.json` next to the agent's own
   `config.json` — it takes priority and would hide the agent's token.
-- **Remote access (relay)** — on the agent PC run `PulseAgent.exe --relay-pair`
+- **Remote access (relay)** — on the agent PC run `CoreGaugeAgent.exe --relay-pair`
   to pair a phone from anywhere (prints a 4-digit code and a pairing link/QR).
   `--relay-devices` lists paired devices; `--relay-revoke <id>` revokes one.
 - **Safety** — kill and power actions always ask for confirmation, and the

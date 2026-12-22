@@ -43,21 +43,21 @@ try {
     Add-AppxPackage $signed
     $pkg = Get-AppxPackage $name
     Check 'package installs' ($null -ne $pkg)
-    $rules = Get-NetFirewallApplicationFilter | Where-Object Program -like '*pulse-agent\PulseAgent.exe'
+    $rules = Get-NetFirewallApplicationFilter | Where-Object Program -like '*pulse-agent\CoreGaugeAgent.exe'
     Check 'manifest firewall rule registered' ($null -ne $rules)
 
     Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!CoreGauge"
     Check 'first launch starts the bundled agent' (Wait-For 40 { Health })
     $data = Join-Path $env:LOCALAPPDATA "Packages\$($pkg.PackageFamilyName)\LocalCache\Local\PulseAgent"
     Check 'agent data is in the package data folder' (Test-Path (Join-Path $data 'config.json'))
-    $agent = Get-Process PulseAgent
+    $agent = Get-Process CoreGaugeAgent
     Check 'agent runs from the package' ($agent.Path -like "$($pkg.InstallLocation)*")
     $token = (Get-Content (Join-Path $data 'config.json') -Raw | ConvertFrom-Json).token
     $snap = Invoke-RestMethod http://127.0.0.1:8770/snapshot -Headers @{ 'X-Pulse-Token' = $token }
     Check 'snapshot has live CPU, memory and processes' (
         $null -ne $snap.cpu.usage -and $snap.memory.totalGB -gt 0 -and $snap.processes.Count -gt 5)
 
-    $udp = Get-NetFirewallApplicationFilter | Where-Object Program -like '*pulse-agent\PulseAgent.exe' |
+    $udp = Get-NetFirewallApplicationFilter | Where-Object Program -like '*pulse-agent\CoreGaugeAgent.exe' |
         Get-NetFirewallRule | Get-NetFirewallPortFilter | Where-Object { $_.Protocol -eq 'UDP' -and $_.LocalPort -eq '5353' }
     Check 'manifest discovery firewall rule registered' ($null -ne $udp)
     python -m pip install --quiet psutil
@@ -81,7 +81,7 @@ try {
     Check 'the self-updater stays off' (-not $checked -and -not (Test-Path (Join-Path $pkg.InstallLocation 'unins000.exe')))
 }
 finally {
-    Get-Process CoreGauge, PulseAgent -ErrorAction Ignore | Stop-Process -Force
+    Get-Process CoreGauge, CoreGaugeAgent, PulseAgent -ErrorAction Ignore | Stop-Process -Force
     Get-AppxPackage $name | Remove-AppxPackage
     Check 'uninstall removes the data folder' (-not ($data -and (Test-Path $data)))
     Remove-Item "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)", "Cert:\CurrentUser\My\$($cert.Thumbprint)"

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Build CoreGauge (release) and stage the unified 2-in-1 Windows Host+Client
-  package (CoreGauge.exe + pulse-agent/ runtime + optional PulseAgent.exe +
+  package (CoreGauge.exe + pulse-agent/ runtime + optional CoreGaugeAgent.exe +
   client README + example override config), zipped for distribution.
   Pass -ClientOnly to omit the local host runtime for remote-only PCs.
 
@@ -57,7 +57,7 @@ if (-not $ClientOnly) {
         if (Test-Path $sidecarTools) {
             Copy-Item $sidecarTools (Join-Path $agentDst 'tools') -Recurse
         }
-        $agentExe = Join-Path $agentSrc 'dist\PulseAgent.exe'
+        $agentExe = Join-Path $agentSrc 'dist\CoreGaugeAgent.exe'
         if (Test-Path $agentExe) {
             Copy-Item $agentExe $stage
         }

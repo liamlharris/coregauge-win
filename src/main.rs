@@ -1759,7 +1759,7 @@ fn local_conn_defaults() -> (u16, String) {
 }
 
 /// In local mode, if 127.0.0.1:<port>/health is unreachable, look for a
-/// sibling PulseAgent.exe or pulse-agent/supervise_agent.py and spawn it
+/// sibling CoreGaugeAgent.exe or pulse-agent/supervise_agent.py and spawn it
 /// detached with CREATE_NO_WINDOW so PulseWin acts as a unified 2-in-1 app.
 fn ensure_local_host_running(host: &str, port: u16, token: &str) {
     if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
@@ -1776,9 +1776,12 @@ fn ensure_local_host_running(host: &str, port: u16, token: &str) {
     let mut py_cands = Vec::new();
     let mut base = dir;
     for _ in 0..3 {
-        exe_cands.push(base.join("PulseAgent.exe"));
-        exe_cands.push(base.join("pulse-agent").join("PulseAgent.exe"));
-        exe_cands.push(base.join("..").join("PulseAgent").join("PulseAgent.exe"));
+        // PulseAgent.exe: the agent's name before 1.1.1.
+        for name in ["CoreGaugeAgent.exe", "PulseAgent.exe"] {
+            exe_cands.push(base.join(name));
+            exe_cands.push(base.join("pulse-agent").join(name));
+            exe_cands.push(base.join("..").join("PulseAgent").join(name));
+        }
         py_cands.push(base.join("pulse-agent").join("supervise_agent.py"));
         py_cands.push(base.join("..").join("PulseAgent").join("supervise_agent.py"));
         base = base.join("..");

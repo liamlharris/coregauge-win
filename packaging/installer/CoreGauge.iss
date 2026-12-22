@@ -1,5 +1,5 @@
 ; CoreGauge-Setup.exe: per-user installer (no admin), also used for self-updates.
-; Needs /DAppVersion=x.y.z /DAppExe=<CoreGauge.exe> /DAgentDir=<folder with PulseAgent.exe>.
+; Needs /DAppVersion=x.y.z /DAppExe=<CoreGauge.exe> /DAgentDir=<folder with CoreGaugeAgent.exe>.
 ; src/update.rs runs it with /VERYSILENT /RELAUNCH=window|tray.
 #define Root AddBackslash(SourcePath) + "..\.."
 
@@ -38,6 +38,8 @@ Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked; C
 [InstallDelete]
 ; Modules a newer agent no longer ships must not linger.
 Type: filesandordirs; Name: "{app}\pulse-agent\_internal"
+; The agent's name before 1.1.1.
+Type: files; Name: "{app}\pulse-agent\PulseAgent.exe"
 
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -124,6 +126,21 @@ begin
     Result := ExtractFileDir(Script);
 end;
 
+{ Stop Windows from starting the old copy at sign-in, where it would take the
+  port first and never be updated. Its script moves to the old copy's folder. }
+procedure DisableOldAutostart(OldDir: String);
+var
+  Script: String;
+  Text: AnsiString;
+  Code: Integer;
+begin
+  Script := ExpandConstant('{userstartup}\PulseAgent.vbs');
+  if LoadStringFromFile(Script, Text) and (Pos(Lowercase(OldDir + '\'), Lowercase(String(Text))) > 0) then
+    RenameFile(Script, OldDir + '\PulseAgent.vbs.old');
+  { Set up by FIX_FIREWALL.bat; does nothing when there is no such task. }
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Change /TN "PulseAgentSupervisor" /DISABLE', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 { Stop copies of the agent run with Python, supervisor included. }
 function StopSourceAgents(Wmi: Variant): Integer;
 var
@@ -143,6 +160,7 @@ begin
     if Dir = '' then
       continue;
     AdoptPairing(Dir);
+    DisableOldAutostart(Dir);
     Result := Result + 1;
     try
       Proc.Terminate(0);
@@ -164,7 +182,7 @@ begin
   Result := 0;
   Locator := CreateOleObject('WbemScripting.SWbemLocator');
   Wmi := Locator.ConnectServer('.', 'root\cimv2');
-  Found := Wmi.ExecQuery('SELECT * FROM Win32_Process WHERE Name=''CoreGauge.exe'' OR Name=''PulseAgent.exe''');
+  Found := Wmi.ExecQuery('SELECT * FROM Win32_Process WHERE Name=''CoreGauge.exe'' OR Name=''CoreGaugeAgent.exe'' OR Name=''PulseAgent.exe''');
   Count := Found.Count;
   if Everywhere then
     Result := StopSourceAgents(Wmi);
@@ -180,7 +198,7 @@ begin
     begin
       if not Everywhere then
         continue;
-      if CompareText(ExtractFileName(Path), 'PulseAgent.exe') = 0 then
+      if CompareText(ExtractFileName(Path), 'CoreGauge.exe') <> 0 then
         AdoptPairing(ExtractFileDir(Path));
     end;
     Result := Result + 1;

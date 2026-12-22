@@ -13,7 +13,7 @@ $env:RUSTFLAGS = "-C target-feature=+crt-static"   # no Visual C++ runtime neede
 cargo build --release
 cd pulse-agent
 python -m pip install -r ../packaging/msix/requirements.txt
-python -m PyInstaller --noconfirm PulseAgentStore.spec
+python -m PyInstaller --noconfirm CoreGaugeAgentStore.spec
 cd ..
 python packaging/msix/build_msix.py --sdk-bin "C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64"
 ```

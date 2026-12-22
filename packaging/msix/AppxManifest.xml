@@ -57,7 +57,7 @@
     <!-- Lets paired devices reach the agent without a UAC prompt. No port range:
          the port is user-configurable, and the rule covers only this exe. -->
     <desktop2:Extension Category="windows.firewallRules">
-      <desktop2:FirewallRules Executable="pulse-agent\PulseAgent.exe">
+      <desktop2:FirewallRules Executable="pulse-agent\CoreGaugeAgent.exe">
         <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="all" />
         <!-- mDNS: the phone app finds this PC by itself. -->
         <desktop2:Rule Direction="in" IPProtocol="UDP" LocalPortMin="5353" LocalPortMax="5353" Profile="all" />
