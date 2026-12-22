@@ -46,6 +46,8 @@ struct Settings {
     /// When false the app ALWAYS talks to the local agent (127.0.0.1) — any
     /// remote host in a discovered config is ignored until it is enabled.
     remote: bool,
+    /// Installed copies only: install new releases without asking.
+    auto_update: bool,
     #[serde(default)]
     last_update_check: Option<u64>,
 }
@@ -65,6 +67,7 @@ impl Default for Settings {
             start_with_windows: false,
             light_theme: false,
             remote: false,
+            auto_update: true,
             last_update_check: None,
         }
     }
@@ -89,9 +92,9 @@ struct Shared {
     /// Bumped by the poller on every new snapshot; the UI timer re-renders
     /// gauges only when it changes (see gen-gating in the timer).
     gen: u64,
-    /// Validated GitHub release URL for the current update badge.
-    update_url: String,
-    /// Guards against overlapping manual update checks.
+    /// Release behind the current update badge.
+    update: Option<update::ReleaseInfo>,
+    /// Guards against overlapping update checks and installs.
     checking_update: bool,
 }
 
@@ -422,6 +425,8 @@ fn main() {
         ui.set_cfg_light_theme(s.light_theme);
         ui.set_cfg_remote(s.remote);
         ui.set_store_install(store::is_packaged());
+        ui.set_self_updating(update::is_installed());
+        ui.set_cfg_auto_update(s.auto_update);
         ui.set_app_version(format!("v{}", update::CURRENT_VERSION).into());
     }
     apply_color_scheme(&ui, settings.lock().unwrap().light_theme);
@@ -442,6 +447,7 @@ fn main() {
             let want_autostart = ui.get_cfg_start_with_windows();
             let want_light = ui.get_cfg_light_theme();
             let want_remote = ui.get_cfg_remote();
+            let want_auto_update = ui.get_cfg_auto_update();
             let auto_msg = if want_autostart != autostart_enabled() {
                 match set_autostart(want_autostart) {
                     Ok(()) => format!(
@@ -479,6 +485,7 @@ fn main() {
                 s.poll_ms = poll_ms;
                 s.start_with_windows = want_autostart;
                 s.light_theme = want_light;
+                s.auto_update = want_auto_update;
             }
             let snap_settings = s_snapshot(&settings);
             let save_err = persist_settings(&snap_settings).err();
@@ -568,6 +575,7 @@ fn main() {
                     let s = settings.lock().unwrap();
                     ui.set_cfg_light_theme(s.light_theme);
                     ui.set_cfg_remote(s.remote);
+                    ui.set_cfg_auto_update(s.auto_update);
                     ui.set_token_set(!s.token.is_empty());
                     ui.set_cfg_token("".into());
                     ui.set_pair_input("".into());
@@ -786,10 +794,22 @@ fn main() {
         });
     }
     {
+        let ui_w = ui.as_weak();
         let shared = shared.clone();
         ui.on_open_update(move || {
-            let url = shared.lock().unwrap().update_url.clone();
-            update::open_release_url(&url);
+            let Some(info) = shared.lock().unwrap().update.clone() else { return };
+            match info.installer {
+                Some(installer) if update::is_installed() => {
+                    if begin_update_work(&shared) {
+                        let ui_w = ui_w.clone();
+                        let shared = shared.clone();
+                        std::thread::spawn(move || {
+                            install_update(&ui_w, &shared, &info.version, &installer);
+                        });
+                    }
+                }
+                _ => update::open_release_url(&info.url),
+            }
         });
     }
     {
@@ -797,12 +817,8 @@ fn main() {
         let settings = settings.clone();
         let shared = shared.clone();
         ui.on_check_updates(move || {
-            {
-                let mut sh = shared.lock().unwrap();
-                if sh.checking_update {
-                    return;
-                }
-                sh.checking_update = true;
+            if !begin_update_work(&shared) {
+                return;
             }
             if let Some(ui) = ui_w.upgrade() {
                 ui.set_update_status("Checking for updates\u{2026}".into());
@@ -810,23 +826,26 @@ fn main() {
             let ui_w = ui_w.clone();
             let settings = settings.clone();
             let shared = shared.clone();
-            std::thread::spawn(move || {
-                let status = update::check_update_status();
-                apply_update_result(&ui_w, &settings, &shared, status, false);
-            });
+            std::thread::spawn(move || check_and_update(&ui_w, &settings, &shared, false));
         });
     }
-    {
-        let last_check = settings.lock().unwrap().last_update_check;
-        if !store::is_packaged() && update::should_auto_check(last_check, update::now_unix_secs()) {
-            let ui_w = ui.as_weak();
-            let settings = settings.clone();
-            let shared = shared.clone();
-            std::thread::spawn(move || {
-                let status = update::check_update_status();
-                apply_update_result(&ui_w, &settings, &shared, status, true);
-            });
-        }
+    if !store::is_packaged() {
+        let ui_w = ui.as_weak();
+        let settings = settings.clone();
+        let shared = shared.clone();
+        // The app can sit in the tray for weeks, so keep looking while it runs.
+        std::thread::spawn(move || {
+            update::clean_up_download();
+            loop {
+                let last_check = settings.lock().unwrap().last_update_check;
+                if update::should_auto_check(last_check, update::now_unix_secs())
+                    && begin_update_work(&shared)
+                {
+                    check_and_update(&ui_w, &settings, &shared, true);
+                }
+                std::thread::sleep(Duration::from_secs(60 * 60));
+            }
+        });
     }
 
     // ---- system tray icon ----
@@ -1419,7 +1438,7 @@ fn settings_json(s: &Settings) -> serde_json::Value {
     let mut json = serde_json::json!({
         "host": s.host, "poll_ms": s.poll_ms,
         "start_with_windows": s.start_with_windows, "light_theme": s.light_theme,
-        "remote": s.remote, "last_update_check": s.last_update_check,
+        "remote": s.remote, "auto_update": s.auto_update, "last_update_check": s.last_update_check,
     });
     // Local mode takes port/token from the agent's config.json; never pin a copy.
     if s.remote {
@@ -1447,47 +1466,88 @@ fn check_update_cli() {
     }
 }
 
-fn apply_update_result(
+/// Claim the single update slot; false when a check or install is under way.
+fn begin_update_work(shared: &Arc<Mutex<Shared>>) -> bool {
+    !std::mem::replace(&mut shared.lock().unwrap().checking_update, true)
+}
+
+/// Check GitHub, show the result, and install a newer version when this copy
+/// updates itself. Runs off the UI thread and releases the update slot.
+/// `quiet`: a background check, which only speaks up when there is an update.
+fn check_and_update(
     ui_w: &slint::Weak<AppWindow>,
     settings: &Arc<Mutex<Settings>>,
     shared: &Arc<Mutex<Shared>>,
-    res: update::UpdateStatus,
-    quiet_when_none: bool,
+    quiet: bool,
 ) {
-    let now = update::now_unix_secs();
-    let ui_w = ui_w.clone();
-    let settings = settings.clone();
-    let shared = shared.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let snap = {
-            let mut s = settings.lock().unwrap();
-            s.last_update_check = update::recorded_check_time(s.last_update_check, &res, now);
-            s.clone()
-        };
-        let _ = persist_settings(&snap);
-        shared.lock().unwrap().checking_update = false;
-        let Some(ui) = ui_w.upgrade() else { return };
-        match res {
-            update::UpdateStatus::Available(info) => {
-                shared.lock().unwrap().update_url = info.url;
-                ui.set_update_badge(format!("Update v{}", info.version).into());
-                ui.set_update_status(format!("Update available: v{}", info.version).into());
-            }
-            update::UpdateStatus::UpToDate => {
+    let res = update::check_update_status();
+    let snap = {
+        let mut s = settings.lock().unwrap();
+        s.last_update_check =
+            update::recorded_check_time(s.last_update_check, &res, update::now_unix_secs());
+        s.clone()
+    };
+    // Saved before any install: a release that fails to install is retried a
+    // day later, not on every start.
+    let saved = persist_settings(&snap).is_ok();
+    let found = match res {
+        update::UpdateStatus::Available(info) => {
+            shared.lock().unwrap().update = Some(info.clone());
+            let version = info.version.clone();
+            let _ = ui_w.upgrade_in_event_loop(move |ui| {
+                ui.set_update_badge(format!("Update v{version}").into());
+                ui.set_update_status(format!("Update available: v{version}").into());
+            });
+            Some(info)
+        }
+        update::UpdateStatus::UpToDate => {
+            let _ = ui_w.upgrade_in_event_loop(move |ui| {
                 ui.set_update_badge("".into());
-                if !quiet_when_none {
+                if !quiet {
                     ui.set_update_status(
                         format!("Up to date (v{})", update::CURRENT_VERSION).into(),
                     );
                 }
-            }
-            update::UpdateStatus::Unavailable => {
-                if !quiet_when_none {
-                    ui.set_update_status("Could not check for updates.".into());
-                }
-            }
+            });
+            None
         }
+        update::UpdateStatus::Unavailable => {
+            if !quiet {
+                set_update_status(ui_w, "Could not check for updates.".into());
+            }
+            None
+        }
+    };
+    if let Some(update::ReleaseInfo { version, installer: Some(installer), .. }) = found {
+        if snap.auto_update && saved && update::is_installed() {
+            install_update(ui_w, shared, &version, &installer);
+            return;
+        }
+    }
+    shared.lock().unwrap().checking_update = false;
+}
+
+/// Download, verify and start the installer, which then replaces this process.
+fn install_update(
+    ui_w: &slint::Weak<AppWindow>,
+    shared: &Arc<Mutex<Shared>>,
+    version: &str,
+    installer: &update::Installer,
+) {
+    set_update_status(ui_w, format!("Installing v{version}\u{2026} CoreGauge will restart."));
+    let result = update::download_installer(installer);
+    let shared = shared.clone();
+    let _ = ui_w.upgrade_in_event_loop(move |ui| {
+        let started = result.and_then(|exe| update::run_installer(&exe, ui.window().is_visible()));
+        if let Err(e) = started {
+            ui.set_update_status(format!("Update failed: {e}.").into());
+        }
+        shared.lock().unwrap().checking_update = false;
     });
+}
+
+fn set_update_status(ui_w: &slint::Weak<AppWindow>, text: String) {
+    let _ = ui_w.upgrade_in_event_loop(move |ui| ui.set_update_status(text.into()));
 }
 
 /// Headless poll diagnostic (no window): poll the agent at the configured
@@ -1639,6 +1699,9 @@ fn discover_settings_from(
         }
         if let Some(r) = v.get("remote").and_then(|x| x.as_bool()) {
             out.remote = r;
+        }
+        if let Some(a) = v.get("auto_update").and_then(|x| x.as_bool()) {
+            out.auto_update = a;
         }
         if let Some(ts) = v.get("last_update_check").and_then(|x| x.as_u64()) {
             out.last_update_check = Some(ts);
@@ -2079,7 +2142,7 @@ mod tests {
             r#"{"port":8770,"token":"agent-tok","enableKill":false}"#,
         )
         .unwrap();
-        let s = discover_settings_from(Some(&exe_dir), None);
+        let mut s = discover_settings_from(Some(&exe_dir), None);
         assert!(s.remote);
         assert_eq!(s.host, "10.0.0.5");
         assert_eq!(s.port, 9001);
@@ -2090,6 +2153,9 @@ mod tests {
         assert_eq!(s.last_update_check, None);
         let parsed: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed.last_update_check, None);
+        assert!(parsed.auto_update, "old settings files get automatic updates");
+        s.auto_update = false;
+        assert_eq!(settings_json(&s)["auto_update"], false);
         let _ = std::fs::remove_dir_all(&root);
     }
 

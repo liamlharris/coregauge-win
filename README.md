@@ -58,16 +58,26 @@ Output: `dist\CoreGauge-client.zip`. `-Smoke` runs `--smoke` against the local a
 
 See [packaging/msix/README.md](packaging/msix/README.md).
 
+## Installer
+
+`CoreGauge-Setup.exe` installs the app and agent for the current user in `%LOCALAPPDATA%\Programs\CoreGauge` (no admin; the agent asks once for its firewall rule on first run). On a first install it stops a running portable copy and takes over its token and pairings. Uninstalling removes settings, token and history, but not the firewall rules, which would need admin.
+
+The **Installer** workflow builds it, then installs, updates and uninstalls it on a clean Windows machine. Sources: `packaging/installer/`.
+
 ## Updates and publishing a release
 
-CoreGauge checks `https://api.github.com/repos/liamlharris/coregauge-win/releases/latest` (public repo, no token) at most once a day. It only shows a notice that links to the release page; it never downloads or runs anything. Drafts, prereleases and tags that are not `vX.Y.Z` are ignored. Until the first release exists the API returns 404 and the check is skipped quietly. `PULSE_UPDATE_URL` overrides the API URL for testing.
+CoreGauge checks `https://api.github.com/repos/liamlharris/coregauge-win/releases/latest` (public repo, no token) once a day while it runs. Drafts, prereleases and tags that are not `vX.Y.Z` are ignored. Until the first release exists the API returns 404 and the check is skipped quietly.
 
-To publish a release (on the Windows PC):
+- **Installed with `CoreGauge-Setup.exe`:** it downloads the release's `CoreGauge-Setup.exe`, checks it against the release's `SHA256SUMS`, installs it silently and restarts, in the tray if it was in the tray. Settings and pairings stay. **Update automatically** in Setup turns this off (`"auto_update": false` in `coregauge.json`); the update button then installs on click.
+- **Portable zip:** it only shows a notice that links to the release page.
+- **Microsoft Store:** the Store updates it.
 
-1. Bump `version` in `Cargo.toml` (e.g. `1.0.1`), commit and push.
-2. `powershell -NoProfile -ExecutionPolicy Bypass -File tools\package-client.ps1 -Smoke` → `dist\CoreGauge-client.zip`.
-3. `gh release create v1.0.1 dist\CoreGauge-client.zip -R liamlharris/coregauge-win --title "CoreGauge 1.0.1" --notes "..."` (not `--draft` or `--prerelease`, or clients won't see it).
-4. Check: `curl -s https://api.github.com/repos/liamlharris/coregauge-win/releases/latest` shows `"tag_name": "v1.0.1"`.
+`PULSE_UPDATE_URL` overrides the API URL for testing; downloads must then come from the same folder as that URL.
+
+To publish a release, which every installed copy will install within about a day:
+
+1. Bump `version` in `Cargo.toml` and `Cargo.lock` (e.g. `1.1.1`) and merge to `main`.
+2. Tag that commit and push the tag: `git tag v1.1.1 && git push origin v1.1.1`. The Installer workflow builds, tests and publishes it. The tag must match the version.
 
 ## Headless / testing flags
 
