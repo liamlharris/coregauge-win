@@ -57,6 +57,13 @@ try {
     Check 'snapshot has live CPU, memory and processes' (
         $null -ne $snap.cpu.usage -and $snap.memory.totalGB -gt 0 -and $snap.processes.Count -gt 5)
 
+    $udp = Get-NetFirewallApplicationFilter | Where-Object Program -like '*pulse-agent\PulseAgent.exe' |
+        Get-NetFirewallRule | Get-NetFirewallPortFilter | Where-Object { $_.Protocol -eq 'UDP' -and $_.LocalPort -eq '5353' }
+    Check 'manifest discovery firewall rule registered' ($null -ne $udp)
+    python -m pip install --quiet psutil
+    python (Join-Path $PSScriptRoot '..\..\pulse-agent\test_discovery.py') --probe 8770 | Out-Host
+    Check 'installed agent is announced on the network' ($LASTEXITCODE -eq 0)
+
     if ($Shot) {
         Start-Sleep 6
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing

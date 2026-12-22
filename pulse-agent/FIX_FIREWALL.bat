@@ -26,6 +26,9 @@ if errorlevel 1 (
 echo [1/2] Adding firewall rule for the Pulse agent...
 netsh advfirewall firewall delete rule name="Pulse Agent (8770)" >nul 2>&1
 netsh advfirewall firewall add rule name="Pulse Agent (8770)" dir=in action=allow protocol=TCP localport=8770
+rem Lets the phone app find this PC by itself (mDNS), same network only.
+netsh advfirewall firewall delete rule name="Pulse Agent discovery" >nul 2>&1
+netsh advfirewall firewall add rule name="Pulse Agent discovery" dir=in action=allow protocol=UDP localport=5353 remoteip=localsubnet
 
 echo [2/2] Registering the logon task (PulseAgentSupervisor, optional)...
 echo       (Startup\PulseAgent.vbs already autostarts the agent at logon -

@@ -330,6 +330,22 @@ try:
         check("restart reports its countdown",
               (code, payload) == (200, {"ok": True, "action": "restart", "delaySeconds": 10}), payload)
 
+    # 10. An install from before LAN discovery gets one prompt for its rule.
+    prompts = []
+    with mock.patch.object(pulse_agent_main, "app_dir", lambda: _tmpdir), \
+            mock.patch.object(pulse_agent_main, "_rule_exists", lambda name: name != pulse_agent_main.DISCOVERY_RULE), \
+            mock.patch.object(pulse_agent_main, "is_admin", lambda: False), \
+            mock.patch.object(pulse_agent_main, "elevate_and_add", lambda port, rule: prompts.append(rule)), \
+            mock.patch.object(agent, "load_config", lambda: {"discoveryEnabled": True}):
+        pulse_agent_main.ensure_discovery_rule(8770)
+        pulse_agent_main.ensure_discovery_rule(8770)
+    os.remove(os.path.join(_tmpdir, "discovery_rule_asked"))
+    check("discovery firewall rule is asked for once", prompts == [pulse_agent_main.DISCOVERY_RULE], prompts)
+    with mock.patch.object(pulse_agent_main, "_rule_exists", lambda name: False), \
+            mock.patch.object(pulse_agent_main, "_add_rule", lambda name, *m: prompts.append(m) or "TCP" in m[0]):
+        check("first run adds both rules", pulse_agent_main.add_rule(8770) and
+              [m[0] for m in prompts[1:]] == ["protocol=UDP", "protocol=TCP"], prompts)
+
     print(f"ALL AGENT UNIT TESTS PASSED ({PASS} checks)")
 finally:
     agent.LOG_PATH = _REAL_LOG

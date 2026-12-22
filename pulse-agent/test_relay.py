@@ -23,7 +23,7 @@ def start_agent(agent_src, port, token, *, prefix="pulse_relay_", config=None, w
     shutil.copyfile(agent_src, dst)
     cfg = {"port": port, "token": token, "enableKill": False, "enablePower": False,
            "sampleIntervalSeconds": 0.5,
-           "relayEnabled": False}  # explicit: prod default is ON — tests must
+           "relayEnabled": False, "discoveryEnabled": False}  # explicit: prod default is ON — tests must
                                    # never ride the real relay by accident
     if config:
         cfg.update(config)

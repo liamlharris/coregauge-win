@@ -36,7 +36,7 @@ For an update, raise `version` in `Cargo.toml` first: the Store refuses a versio
 
 - Settings, token, logs and history live in `%LOCALAPPDATA%\PulseAgent`, which Windows redirects into the package's own storage and deletes on uninstall. The install folder is read-only.
 - "Start with Windows" uses the manifest's startup task instead of the Run key.
-- The firewall rule comes from the manifest, so there is no UAC prompt.
+- The firewall rules (the agent's port, and UDP 5353 for LAN discovery) come from the manifest, so there is no UAC prompt.
 - The GitHub update check is off; the Store updates the app.
 - Opening the app again shows the running window instead of starting a second copy.
 - Quit also stops the agent. Closing the window keeps both running in the tray.

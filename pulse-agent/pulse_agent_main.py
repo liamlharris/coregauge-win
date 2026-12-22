@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import agent  # bundled with the exe; module-level code is side-effect free
@@ -62,8 +63,15 @@ def rule_name(port: int) -> str:
     return f"Pulse Agent ({port})"
 
 
+# Lets phones on the same network ask "which PCs run CoreGauge?" (mDNS).
+DISCOVERY_RULE = "Pulse Agent discovery"
+
+
 def rule_exists(port: int) -> bool:
-    name = rule_name(port)
+    return _rule_exists(rule_name(port))
+
+
+def _rule_exists(name: str) -> bool:
     try:
         res = subprocess.run(
             [NETSH, "advfirewall", "firewall", "show", "rule", f"name={name}"],
@@ -76,11 +84,18 @@ def rule_exists(port: int) -> bool:
 
 
 def add_rule(port: int) -> bool:
+    """Add whichever of our two rules is missing; True when the port is open.
+    Without the discovery rule the phone can still pair by QR code or address."""
+    if not _rule_exists(DISCOVERY_RULE):
+        _add_rule(DISCOVERY_RULE, "protocol=UDP", "localport=5353", "remoteip=localsubnet")
+    return rule_exists(port) or _add_rule(rule_name(port), "protocol=TCP", f"localport={port}")
+
+
+def _add_rule(name: str, *match: str) -> bool:
     try:
         res = subprocess.run(
             [NETSH, "advfirewall", "firewall", "add", "rule",
-             f"name={rule_name(port)}", "dir=in", "action=allow",
-             "protocol=TCP", f"localport={port}"],
+             f"name={name}", "dir=in", "action=allow", *match],
             capture_output=True, text=True, errors="replace", timeout=30,
             creationflags=CREATE_NO_WINDOW,
         )
@@ -89,8 +104,8 @@ def add_rule(port: int) -> bool:
         return False
 
 
-def elevate_and_add(port: int) -> bool:
-    """Re-launch ourselves elevated (one UAC prompt), wait for the rule."""
+def elevate_and_add(port: int, wait_for: str) -> bool:
+    """Re-launch ourselves elevated (one UAC prompt), wait for rule `wait_for`."""
     if os.environ.get("PULSE_NO_ELEVATE"):
         print("[firewall] PULSE_NO_ELEVATE is set — skipping the UAC prompt.")
         print("[firewall] NOTE: without the rule, LAN devices may not reach the agent.")
@@ -107,7 +122,7 @@ def elevate_and_add(port: int) -> bool:
         return False
     for _ in range(90):  # wait up to 90 s for the elevated child to land the rule
         time.sleep(1)
-        if rule_exists(port):
+        if _rule_exists(wait_for):
             return True
     return False
 
@@ -117,15 +132,32 @@ def ensure_firewall(port: int) -> None:
         return  # the package manifest declares the rule; no UAC prompt needed
     if rule_exists(port):
         print(f"[firewall] rule '{rule_name(port)}' present — OK")
+        # In the background: an unanswered prompt must never keep the agent down.
+        threading.Thread(target=ensure_discovery_rule, args=(port,), daemon=True).start()
         return
     print(f"[firewall] rule missing — adding it (one UAC prompt may appear)...")
-    ok = add_rule(port) if is_admin() else elevate_and_add(port)
+    ok = add_rule(port) if is_admin() else elevate_and_add(port, rule_name(port))
     if ok:
         print("[firewall] rule added — LAN devices can reach the agent")
     else:
         print("[firewall] WARNING: could not add the rule automatically.")
         print("[firewall]        Re-run as administrator, or use FIX_FIREWALL.bat.")
         print("[firewall]        Serving anyway — localhost still works.")
+
+
+def ensure_discovery_rule(port: int) -> None:
+    """Installs from before LAN discovery have only the port rule. Ask for the
+    second one a single time: it is a convenience, not worth a prompt per start."""
+    asked = os.path.join(app_dir(), "discovery_rule_asked")
+    if (not agent.load_config().get("discoveryEnabled") or os.path.exists(asked)
+            or _rule_exists(DISCOVERY_RULE)):
+        return
+    try:
+        open(asked, "w").close()
+    except OSError:
+        return  # could not remember having asked, so don't ask
+    if not (add_rule(port) if is_admin() else elevate_and_add(port, DISCOVERY_RULE)):
+        print("[firewall] discovery rule not added — pair with the QR code or IP address.")
 
 
 def main() -> None:

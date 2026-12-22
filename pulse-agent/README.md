@@ -159,6 +159,9 @@ The Mac-side app lives at `/Users/bill/Desktop/Pulse`.
   `python supervise_agent.py` (see its docstring for stop rules).
 - Requires: Python 3 + `psutil` (`pip install psutil`).
 
+LAN discovery (on by default): the agent announces this PC on the local network (mDNS, UDP 5353) so the
+phone app lists it by itself. Set `"discoveryEnabled": false` and restart to disable.
+
 Relay (on by default): `"relayEnabled": true` and
 `"relayUrl": "https://relay.coregauge.app"` (defaults) in `config.json`; set
 `"relayEnabled": false` and restart to disable. On first connect the agent registers its `agent_id.json` id with the
