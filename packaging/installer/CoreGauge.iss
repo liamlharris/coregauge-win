@@ -101,14 +101,16 @@ end;
   port. The Microsoft Store copy is always left alone. }
 function StopOnce(Everywhere: Boolean): Integer;
 var
-  Wmi, Found, Proc: Variant;
-  I: Integer;
+  Locator, Wmi, Found, Proc: Variant;
+  I, Count: Integer;
   Path: String;
 begin
   Result := 0;
-  Wmi := CreateOleObject('WbemScripting.SWbemLocator').ConnectServer('.', 'root\cimv2');
+  Locator := CreateOleObject('WbemScripting.SWbemLocator');
+  Wmi := Locator.ConnectServer('.', 'root\cimv2');
   Found := Wmi.ExecQuery('SELECT * FROM Win32_Process WHERE Name=''CoreGauge.exe'' OR Name=''PulseAgent.exe''');
-  for I := 0 to Found.Count - 1 do
+  Count := Found.Count;
+  for I := 0 to Count - 1 do
   begin
     Proc := Found.ItemIndex(I);
     if VarIsNull(Proc.ExecutablePath) then
