@@ -203,8 +203,15 @@ fn download_dir() -> PathBuf {
 }
 
 /// Remove the installer left behind by the update that started this version.
+/// It is still finishing at that point, and Windows won't delete a running exe.
 pub fn clean_up_download() {
-    let _ = std::fs::remove_dir_all(download_dir());
+    let dir = download_dir();
+    for _ in 0..10 {
+        if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// Download the installer and check it against the release's SHA256SUMS.

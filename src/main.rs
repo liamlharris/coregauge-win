@@ -830,19 +830,21 @@ fn main() {
         });
     }
     if !store::is_packaged() {
-        update::clean_up_download();
         let ui_w = ui.as_weak();
         let settings = settings.clone();
         let shared = shared.clone();
         // The app can sit in the tray for weeks, so keep looking while it runs.
-        std::thread::spawn(move || loop {
-            let last_check = settings.lock().unwrap().last_update_check;
-            if update::should_auto_check(last_check, update::now_unix_secs())
-                && begin_update_work(&shared)
-            {
-                check_and_update(&ui_w, &settings, &shared, true);
+        std::thread::spawn(move || {
+            update::clean_up_download();
+            loop {
+                let last_check = settings.lock().unwrap().last_update_check;
+                if update::should_auto_check(last_check, update::now_unix_secs())
+                    && begin_update_work(&shared)
+                {
+                    check_and_update(&ui_w, &settings, &shared, true);
+                }
+                std::thread::sleep(Duration::from_secs(60 * 60));
             }
-            std::thread::sleep(Duration::from_secs(60 * 60));
         });
     }
 

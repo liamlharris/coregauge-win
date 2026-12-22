@@ -61,6 +61,8 @@ Filename: "{app}\CoreGauge.exe"; Parameters: "--minimized"; Flags: nowait; Check
 ; Token, pairings, history and logs, like a Store uninstall.
 Type: filesandordirs; Name: "{app}\pulse-agent"
 Type: files; Name: "{app}\coregauge.json"
+; Setup does not count the folder as its own when AdoptPairing created it.
+Type: dirifempty; Name: "{app}"
 
 [Code]
 var
