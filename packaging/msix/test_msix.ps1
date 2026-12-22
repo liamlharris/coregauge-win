@@ -75,6 +75,10 @@ try {
     Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!CoreGauge"
     Start-Sleep 5
     Check 'a second launch reuses the running app' (@(Get-Process CoreGauge).Count -eq 1)
+    # The Store updates this copy. The app's own updater saves the time of each check.
+    $settings = Join-Path $data 'coregauge.json'
+    $checked = (Test-Path $settings) -and (Get-Content $settings -Raw | ConvertFrom-Json).last_update_check
+    Check 'the self-updater stays off' (-not $checked -and -not (Test-Path (Join-Path $pkg.InstallLocation 'unins000.exe')))
 }
 finally {
     Get-Process CoreGauge, PulseAgent -ErrorAction Ignore | Stop-Process -Force
