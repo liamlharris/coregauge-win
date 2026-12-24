@@ -41,6 +41,7 @@ Write-Host "== staging $stage =="
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item $exe $stage
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
 Copy-Item (Join-Path $PSScriptRoot 'README-CLIENT.txt') $stage
 Copy-Item (Join-Path $PSScriptRoot 'pulsewin.example.json') $stage
 

@@ -43,6 +43,7 @@ Type: files; Name: "{app}\pulse-agent\PulseAgent.exe"
 
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#AgentDir}\*"; DestDir: "{app}\pulse-agent"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

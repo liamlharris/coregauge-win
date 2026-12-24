@@ -66,6 +66,7 @@ def main() -> None:
         stage = work / "stage"
         shutil.copytree(HERE / "Assets", stage / "Assets")
         shutil.copy2(args.exe, stage / "CoreGauge.exe")
+        shutil.copy2(ROOT / "LICENSE", stage / "LICENSE.txt")
         shutil.copytree(args.agent_dir, stage / "pulse-agent")
         shutil.copy2(HERE / "priconfig.xml", work)
         (stage / "AppxManifest.xml").write_text(manifest, encoding="utf-8")
