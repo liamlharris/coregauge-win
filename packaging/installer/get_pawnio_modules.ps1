@@ -6,7 +6,7 @@
 param([Parameter(Mandatory)][string]$OutDir)
 $ErrorActionPreference = 'Stop'
 $version = '0.2.12'
-$sha256 = ''
+$sha256 = '09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d'
 
 $work = Join-Path ([IO.Path]::GetTempPath()) 'pawnio-modules'
 Remove-Item $work -Recurse -Force -ErrorAction Ignore
