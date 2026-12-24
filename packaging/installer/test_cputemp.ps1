@@ -24,6 +24,14 @@ $task = 'CoreGauge CPU temperature'
 $dir = Join-Path $env:ProgramFiles 'CoreGauge CPU temperature'
 
 Write-Host "CPU: $((Get-CimInstance Win32_Processor).Name | Select-Object -First 1)"
+# This machine's CPU only tries one of the two modules, so look into both files.
+$modules = Join-Path (Split-Path $Exe) 'pawnio'
+foreach ($m in @(@('AMDFamily17.bin', 'ioctl_read_smn'), @('IntelMSR.bin', 'ioctl_read_msr'))) {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Join-Path $modules $m[0])))
+    Write-Host "      $($m[0]): $([regex]::Matches($text, 'ioctl_\w+').Value -join ', ')"
+    Check "$($m[0]) has the function the app calls" ($text.Contains($m[1] + "`0"))
+}
+
 Check 'turning it on succeeds' ((Run '--install-cpu-temp') -eq 0)
 Check 'the helper answers' (Wait-For 20 { (Sensors).ok })
 $before = Sensors
