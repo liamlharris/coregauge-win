@@ -936,6 +936,13 @@ class _AdapterType(ctypes.Structure):  # D3DKMT_ADAPTERTYPE
     INDIRECT_DISPLAY = 1 << 6
 
 
+class _DeviceIds(ctypes.Structure):  # D3DKMT_QUERY_DEVICE_IDS
+    TYPE = 31
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "PhysicalAdapterIndex", "VendorID", "DeviceID", "SubVendorID",
+        "SubSystemID", "RevisionID", "BusType")]
+
+
 class _AdapterPerfData(ctypes.Structure):  # D3DKMT_ADAPTER_PERFDATA
     TYPE = 62
     _fields_ = [("PhysicalAdapterIndex", ctypes.c_uint32),
@@ -948,6 +955,9 @@ class _AdapterPerfData(ctypes.Structure):  # D3DKMT_ADAPTER_PERFDATA
                 ("Power", ctypes.c_uint32),        # 0.1 % of the limit, not watts
                 ("Temperature", ctypes.c_uint32),  # 0.1 deg C
                 ("PowerStateOverride", ctypes.c_uint8)]
+
+
+_GPU_MAKERS = {0x10DE: "NVIDIA", 0x1002: "AMD", 0x8086: "Intel"}
 
 
 class _D3dkmt:
@@ -985,9 +995,11 @@ class _D3dkmt:
             text = self._query(info.hAdapter, _AdapterRegistryInfo)
             size = self._query(info.hAdapter, _SegmentSizeInfo)
             where = self._query(info.hAdapter, _AdapterAddress)
+            ids = self._query(info.hAdapter, _DeviceIds)
             found.append({
                 "handle": info.hAdapter,
                 "luid": (info.LuidHigh, info.LuidLow),
+                "maker": _GPU_MAKERS.get(ids.VendorID if ids else 0, ""),
                 "name": (bytes(text.AdapterString).decode("utf-16-le", "replace")
                          .split("\0")[0] if text else ""),
                 "vram": size.DedicatedVideoMemorySize if size else 0,
@@ -1187,7 +1199,8 @@ class DxGpus:
                 not flags & _AdapterType.DISCRETE
                 and (address[0] == 0 or gpu["vram"] < self._MIN_VRAM))
             gpu["name"] = " ".join(
-                re.sub(r"\((?:R|TM|C)\)", " ", gpu["name"], flags=re.I).split()) or "GPU"
+                re.sub(r"\((?:R|TM|C)\)", " ", gpu["name"], flags=re.I).split()
+            ) or f"{gpu['maker']} GPU".strip()
         self._adapters.sort(key=lambda g: (g["integrated"], g["address"]))
 
     def _read_gpus(self, now, vram):
@@ -1197,7 +1210,7 @@ class DxGpus:
             self._scan(now)
         gpus = []
         for gpu in self._adapters:
-            if gpu["name"].upper().startswith("NVIDIA") and _resolve_nvidia_smi():
+            if gpu["maker"] == "NVIDIA" and _resolve_nvidia_smi():
                 continue
             luid = gpu["luid"]
             # An idle GPU may have no engine in use at all, but it keeps its

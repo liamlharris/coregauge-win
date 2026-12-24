@@ -10,7 +10,7 @@ mod pairing;
 mod store;
 mod update;
 
-use api::{AgentClient, Premium, Snapshot};
+use api::{AgentClient, Gpu, Premium, Snapshot};
 use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::sync::{Arc, Mutex};
@@ -202,7 +202,7 @@ fn badge_color(name: &str, light: bool) -> Color {
     }
 }
 
-fn update_proc_model(model: &VecModel<ProcessRow>, rows: &[ProcessRow]) {
+fn update_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: &[T]) {
     let have = model.row_count();
     let need = rows.len();
     if have > need {
@@ -907,6 +907,8 @@ fn main() {
     let top_proc_model = std::rc::Rc::new(VecModel::<ProcessRow>::default());
     ui.set_processes(ModelRc::new(proc_model.clone()));
     ui.set_top_processes(ModelRc::new(top_proc_model.clone()));
+    let more_gpus_model = std::rc::Rc::new(VecModel::<GaugeLine>::default());
+    ui.set_more_gpus(ModelRc::new(more_gpus_model.clone()));
     let sort_mode = Arc::new(Mutex::new(String::from("cpu")));
     let force_rerender = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -1063,7 +1065,8 @@ fn main() {
             };
             set_str_if_changed!(ui, get_cpu_sub, set_cpu_sub, cpu_sub);
             // GPU
-            if let Some(gpu) = &snap.gpu {
+            let gpus = snap.all_gpus();
+            if let Some(gpu) = gpus.first() {
                 let usage = gpu.usage.unwrap_or(0.0);
                 set_str_if_changed!(ui, get_gpu_value, set_gpu_value, fmt_pct(gpu.usage));
                 set_str_if_changed!(ui, get_gpu_arc, set_gpu_arc, gauge_arc_svg(usage));
@@ -1080,10 +1083,7 @@ fn main() {
                 } else {
                     set_str_if_changed!(ui, get_gpu_temp, set_gpu_temp, "");
                 }
-                let mut parts: Vec<String> = Vec::new();
-                if let (Some(u), Some(t)) = (gpu.memory_used_gb, gpu.memory_total_gb) {
-                    parts.push(format!("{:.1}/{:.1} GB", u, t));
-                }
+                let mut parts: Vec<String> = gpu_memory(gpu).into_iter().collect();
                 if let Some(w) = gpu.power_w {
                     parts.push(format!("{w:.0} W"));
                 }
@@ -1099,6 +1099,9 @@ fn main() {
                 gpu_hist.clear();
                 set_str_if_changed!(ui, get_gpu_spark, set_gpu_spark, "");
             }
+            // Further GPUs: one line each at the foot of the GPU card.
+            let lines: Vec<GaugeLine> = gpus.iter().skip(1).map(|g| gpu_line(g)).collect();
+            update_model(&more_gpus_model, &lines);
             // Memory
             if let Some(mem) = &snap.memory {
                 set_str_if_changed!(ui, get_mem_value, set_mem_value, fmt_gb(mem.used_gb, mem.total_gb));
@@ -1194,8 +1197,8 @@ fn main() {
             };
             let rows: Vec<ProcessRow> = order.iter().take(25).map(|&i| make_row(i)).collect();
             let top_rows: Vec<ProcessRow> = rows.iter().take(5).cloned().collect();
-            update_proc_model(&proc_model, &rows);
-            update_proc_model(&top_proc_model, &top_rows);
+            update_model(&proc_model, &rows);
+            update_model(&top_proc_model, &top_rows);
         });
     }
 
@@ -1943,6 +1946,24 @@ fn fmt_gb(used: Option<f64>, total: Option<f64>) -> SharedString {
     }
 }
 
+/// "3.0/12.0 GB"; nothing when the GPU reports no memory of its own.
+fn gpu_memory(gpu: &Gpu) -> Option<String> {
+    match (gpu.memory_used_gb, gpu.memory_total_gb) {
+        (Some(u), Some(t)) if t > 0.0 => Some(format!("{u:.1}/{t:.1} GB")),
+        _ => None,
+    }
+}
+
+fn gpu_line(gpu: &Gpu) -> GaugeLine {
+    let mut readings = vec![fmt_pct(gpu.usage).to_string()];
+    readings.extend(gpu.temperature.map(|t| format!("{t:.0}°C")));
+    readings.extend(gpu_memory(gpu));
+    GaugeLine {
+        name: gpu.name.as_deref().unwrap_or("GPU").into(),
+        readings: readings.join(" · ").into(),
+    }
+}
+
 fn fmt_uptime(secs: f64) -> SharedString {
     let s = secs as i64;
     let (d, h, m) = (s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
@@ -2296,6 +2317,23 @@ mod tests {
     }
 
     #[test]
+    fn every_gpu_is_listed_whatever_the_agents_age() {
+        let main = r#"{"usage":88.0,"temperature":57.0,"memoryUsedGB":6.0,"memoryTotalGB":24.0,"name":"Main"}"#;
+        let old: Snapshot = serde_json::from_str(&format!(r#"{{"gpu":{main}}}"#)).unwrap();
+        assert_eq!(old.all_gpus().len(), 1);
+        let new: Snapshot = serde_json::from_str(&format!(
+            r#"{{"gpu":{main},"gpus":[{main},{{"usage":41.0,"temperature":null,"memoryUsedGB":0.0,"memoryTotalGB":0.0,"name":"Second"}}]}}"#
+        ))
+        .unwrap();
+        let gpus = new.all_gpus();
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpu_line(gpus[0]).readings, "88% · 57°C · 6.0/24.0 GB");
+        assert_eq!((gpu_line(gpus[1]).name, gpu_line(gpus[1]).readings), ("Second".into(), "41%".into()));
+        let none: Snapshot = serde_json::from_str(r#"{"gpu":null,"gpus":[]}"#).unwrap();
+        assert!(none.all_gpus().is_empty());
+    }
+
+    #[test]
     fn stale_pid_kill_check_detects_missing_or_reused_pid() {
         let snap = Snapshot {
             pc_name: Some("PC".into()),
@@ -2303,6 +2341,7 @@ mod tests {
             uptime: None,
             cpu: None,
             gpu: None,
+            gpus: Vec::new(),
             memory: None,
             disk: None,
             network: None,

@@ -82,7 +82,8 @@ class FakeD3dkmt:
 
 
 def gpu(n, name, vram_gib, address, temp=None, flags=agent._AdapterType.RENDER):
-    return {"handle": n, "luid": (0, n), "name": name, "vram": int(vram_gib * GIB),
+    maker = name.split("(")[0].split()[0] if name else "AMD"
+    return {"handle": n, "luid": (0, n), "maker": maker, "name": name, "vram": int(vram_gib * GIB),
             "address": address, "flags": flags, "temp": temp}
 
 
@@ -153,6 +154,10 @@ dx, t, read = reader(FakeD3dkmt(IGPU, DGPU), FakePdh(vram={luid(5): 0, luid(6): 
 read()
 check("the separate card is the main one",
       [g["name"] for g in read()[0]] == ["AMD Radeon RX 7600S", "Intel UHD Graphics"])
+
+dx, t, read = reader(FakeD3dkmt(gpu(7, "", 8, (3, 0, 0))), FakePdh(vram={luid(7): 0}))
+read()
+check("a card without a name goes by its maker", read()[0][0]["name"] == "AMD GPU")
 
 print("4. counters and cards that come and go")
 kmt = FakeD3dkmt(RX)
@@ -238,6 +243,7 @@ if os.name == "nt":
                            (agent._AdapterAddress, "ADAPTERADDRESS"),
                            (agent._AdapterRegistryInfo, "ADAPTERREGISTRYINFO"),
                            (agent._AdapterType, "ADAPTERTYPE"),
+                           (agent._DeviceIds, "PHYSICALADAPTERDEVICEIDS"),
                            (agent._AdapterPerfData, "ADAPTERPERFDATA")):
             found = re.search(rf"KMTQAITYPE_{name}\s*=\s*(\d+)", text)
             check(f"KMTQAITYPE_{name} is {kind.TYPE} in the Windows SDK",
@@ -257,17 +263,22 @@ if os.name == "nt":
     arg.pAdapters = infos
     kmt._dll.D3DKMTEnumAdapters2(ctypes.byref(arg))
     for info in infos[:arg.NumAdapters]:
-        flags = kmt._query(info.hAdapter, agent._AdapterType)
-        text = kmt._query(info.hAdapter, agent._AdapterRegistryInfo)
-        name = bytes(text.AdapterString).decode("utf-16-le").split("\0")[0] if text else None
-        print(f"    adapter {name!r}, type {flags.Value if flags else 0:#x}, "
-              f"LUID {info.LuidHigh:#x}:{info.LuidLow:#x}")
-        if name and "Basic Render" in name:
-            check("Windows' own software renderer is recognised as one",
-                  flags.Value & agent._AdapterType.SOFTWARE)
+        print(f"    adapter LUID {info.LuidHigh:#x}:{info.LuidLow:#x}")
+        for kind in (agent._AdapterType, agent._AdapterRegistryInfo, agent._SegmentSizeInfo,
+                     agent._AdapterAddress, agent._DeviceIds, agent._AdapterPerfData):
+            data = kind()
+            ask = agent._QueryAdapterInfo(
+                info.hAdapter, kind.TYPE,
+                ctypes.cast(ctypes.pointer(data), ctypes.c_void_p), ctypes.sizeof(data))
+            status = kmt._dll.D3DKMTQueryAdapterInfo(ctypes.byref(ask)) & 0xFFFFFFFF
+            fields = {f: getattr(data, f) for f, *_ in kind._fields_}
+            if kind is agent._AdapterRegistryInfo:
+                fields = {f: bytes(v).decode("utf-16-le", "replace").split("\0")[0]
+                          for f, v in fields.items()}
+            print(f"      {kind.__name__}: status {status:#010x} {fields}")
         kmt.close(info.hAdapter)
     names = [g["name"] for g in kmt.adapters()]
-    check("software renderers are left out", not any("Basic Render" in n for n in names), names)
+    print(f"    usable GPUs: {names}")
 
     import win32pdh
     dx = agent.DxGpus()

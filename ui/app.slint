@@ -11,6 +11,12 @@ export struct ProcessRow {
     badge-color: color,
 }
 
+// A further device under a gauge, e.g. the second GPU.
+export struct GaugeLine {
+    name: string,
+    readings: string,
+}
+
 component UsageRing inherits Rectangle {
     in property <string> value-text: "—";
     in property <string> unit-text: "";
@@ -138,6 +144,7 @@ component GaugeCard inherits Rectangle {
     in property <string> spark-path: "";
     in property <string> temp-text: "";
     in property <color> temp-color: #34D399;
+    in property <[GaugeLine]> more;
     in property <color> accent: #22D3EE;
     in property <color> card-bg: #0E1015;
     in property <color> card-border: #202530;
@@ -204,6 +211,19 @@ component GaugeCard inherits Rectangle {
             min-width: 0px;
             horizontal-stretch: 1;
             overflow: elide;
+        }
+
+        for line in root.more : HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: line.name;
+                color: root.sub-color;
+                font-size: 11px;
+                min-width: 0px;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Text { text: line.readings; color: root.text-color; font-size: 11px; font-weight: 700; }
         }
     }
 }
@@ -317,6 +337,7 @@ export component AppWindow inherits Window {
     in property <string> gpu-spark: "";
     in property <string> gpu-temp: "";
     in property <color> gpu-temp-color: root.pal-success;
+    in property <[GaugeLine]> more-gpus;
 
     in property <string> mem-value: "—";
     in property <string> mem-sub: "";
@@ -570,6 +591,7 @@ export component AppWindow inherits Window {
                         spark-path: root.gpu-spark;
                         temp-text: root.gpu-temp;
                         temp-color: root.gpu-temp-color;
+                        more: root.more-gpus;
                         accent: root.pal-gpu;
                         card-bg: root.pal-card;
                         card-border: root.pal-card-border;
@@ -605,6 +627,7 @@ export component AppWindow inherits Window {
                         spark-path: root.gpu-spark;
                         temp-text: root.gpu-temp;
                         temp-color: root.gpu-temp-color;
+                        more: root.more-gpus;
                         accent: root.pal-gpu;
                         card-bg: root.pal-card;
                         card-border: root.pal-card-border;
