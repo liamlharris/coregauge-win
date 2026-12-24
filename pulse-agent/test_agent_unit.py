@@ -180,14 +180,17 @@ try:
             return None
 
         def GetFormattedCounterArray(self, handle, fmt):
+            luid = "luid_0x00000000_0x0000D3A1_phys_0"
+            if "Adapter Memory" in handle:
+                return {luid: 1048576.0}
             if "Dedicated" in handle:
-                return {"pid_42_luid_0_phys_0": 10 * 1048576.0}
+                return {f"pid_42_{luid}": 10 * 1048576.0}
             if "Shared" in handle:
-                return {"pid_42_luid_0_phys_0": 2 * 1048576.0}
+                return {f"pid_42_{luid}": 2 * 1048576.0}
             return {
-                "pid_42_luid_0_eng_0_engtype_3D": 12.5,
-                "pid_42_luid_0_eng_1_engtype_3D": 7.5,
-                "pid_42_luid_0_eng_2_engtype_Copy": 5.0,
+                f"pid_42_{luid}_eng_0_engtype_3D": 12.5,
+                f"pid_42_{luid}_eng_1_engtype_3D": 7.5,
+                f"pid_42_{luid}_eng_2_engtype_Copy": 5.0,
             }
 
         def CloseQuery(self, q):
@@ -196,8 +199,8 @@ try:
     with mock.patch.object(agent, "win32pdh", FakeWin32Pdh()):
         m1, u1 = sam_pdh._gpu_process_stats()
         check("PDH fail returns empty and sets 60s retry",
-              m1 == {} and u1 == {} and sam_pdh._pdh_retry_at == 160.0
-              and sam_pdh._pdh_query is None)
+              m1 == {} and u1 == {} and sam_pdh._dx._pdh_retry_at == 160.0
+              and sam_pdh._dx._pdh_query is None)
         mono_t[0] = 130.0
         sam_pdh._gpu_process_stats()
         check("PDH does not retry before deadline", pdh_state["open_calls"] == 1)

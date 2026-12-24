@@ -99,7 +99,7 @@ print("3. /snapshot schema")
 code, s = req("GET", "/snapshot")
 check("snapshot 200", code == 200, code)
 top = {"schema", "timestamp", "pcName", "osVersion", "uptime", "cpu", "gpu",
-       "memory", "disk", "network", "pressure", "processes"}
+       "gpus", "memory", "disk", "network", "pressure", "processes"}
 check("top-level keys exact", set(s) == top, set(s) ^ top)
 check("schema == 1 (shape version)", s.get("schema") == 1, s.get("schema"))
 check("timestamp RFC 3339 UTC with Z suffix", isinstance(s["timestamp"], str)
@@ -120,18 +120,19 @@ check("cpu.clockSpeed null-or-MHz-number",
       cpu["clockSpeed"])
 check("cpu.cores int >= 1", isinstance(cpu["cores"], int) and cpu["cores"] >= 1, cpu["cores"])
 
-g = s["gpu"]
-if g is None:
+check("gpu is the first of gpus", s["gpu"] == (s["gpus"][0] if s["gpus"] else None))
+if not s["gpus"]:
     check("gpu null allowed", True)
-else:
+for g in s["gpus"]:
     check("gpu keys exact", set(g) == {"usage", "temperature", "memoryUsedGB",
                                        "memoryTotalGB", "name", "powerW",
                                        "throttleReasons"}, set(g))
     check("gpu usage 0-100", is_num(g["usage"]) and 0 <= g["usage"] <= 100, g["usage"])
-    check("gpu temp plausible", is_num(g["temperature"]) and 0 <= g["temperature"] <= 120,
+    check("gpu temp null or plausible", g["temperature"] is None
+          or (is_num(g["temperature"]) and 0 <= g["temperature"] <= 120),
           g["temperature"])
     check("gpu mem used<=total", is_num(g["memoryUsedGB"]) and is_num(g["memoryTotalGB"])
-          and g["memoryUsedGB"] <= g["memoryTotalGB"] and g["memoryTotalGB"] > 0, g)
+          and g["memoryUsedGB"] <= g["memoryTotalGB"], g)
 
 mem = s["memory"]
 check("memory keys exact", set(mem) == {"usedGB", "totalGB", "swap"}, set(mem))

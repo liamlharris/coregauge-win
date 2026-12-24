@@ -36,6 +36,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Agent GPU readings against the real Windows calls
+        run: |
+          python -m pip install --quiet -r packaging/msix/requirements.txt
+          python pulse-agent/test_gpus.py
 
   app:
     runs-on: windows-latest
