@@ -213,8 +213,8 @@ component GaugeCard inherits Rectangle {
             overflow: elide;
         }
 
-        for line in root.more : HorizontalLayout {
-            spacing: 8px;
+        for line in root.more : VerticalLayout {
+            spacing: 2px;
             Text {
                 text: line.name;
                 color: root.sub-color;
@@ -223,7 +223,15 @@ component GaugeCard inherits Rectangle {
                 horizontal-stretch: 1;
                 overflow: elide;
             }
-            Text { text: line.readings; color: root.text-color; font-size: 11px; font-weight: 700; }
+            Text {
+                text: line.readings;
+                color: root.text-color;
+                font-size: 11px;
+                font-weight: 700;
+                min-width: 0px;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
         }
     }
 }
