@@ -23,14 +23,19 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 winreg = "0.56.0"
 qrcode = { version = "0.14", default-features = false }
-# Store (MSIX) install support, see src/store.rs. Same version slint already pulls in.
+# Store (MSIX) install support (src/store.rs) and CPU temperature (src/cputemp.rs). Same version slint already pulls in.
 windows = { version = "0.62", features = [
     "ApplicationModel",
     "ApplicationModel_Activation",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
+    "Win32_System_IO",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 sha2 = { version = "0.10", default-features = false }
 

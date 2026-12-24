@@ -43,6 +43,8 @@ try {
     Add-AppxPackage $signed
     $pkg = Get-AppxPackage $name
     Check 'package installs' ($null -ne $pkg)
+    # Store rules: no driver, so none of the CPU temperature offer (packaging/README.md).
+    Check 'the package has no driver modules' (-not (Get-ChildItem $pkg.InstallLocation -Recurse | Where-Object Name -match 'pawnio|AMDFamily|IntelMSR'))
     $rules = Get-NetFirewallApplicationFilter | Where-Object Program -like '*pulse-agent\CoreGaugeAgent.exe'
     Check 'manifest firewall rule registered' ($null -ne $rules)
 

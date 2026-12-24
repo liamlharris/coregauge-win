@@ -255,9 +255,13 @@ pub fn recorded_check_time(last: Option<u64>, status: &UpdateStatus, now: u64) -
 
 /// Open a validated release URL in the default browser via rundll32 (never cmd /C).
 pub fn open_release_url(url: &str) {
-    let safe = validate_release_url(url);
+    open_url(&validate_release_url(url));
+}
+
+/// Open a web address in the browser. Only for addresses we chose ourselves.
+pub fn open_url(url: &str) {
     let _ = std::process::Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", &safe])
+        .args(["url.dll,FileProtocolHandler", url])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }

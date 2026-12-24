@@ -478,11 +478,18 @@ decides when a closed app may check by itself, which can take hours.
 
 Desktop Ryzen CPUs expose no OS-level sensor API on Windows (no ACPI thermal
 zones, no WMI/perf-counter instances). The agent therefore reads
-`cpu.temperature` from an optional **elevated sidecar** (`sensor_sidecar.py`,
-127.0.0.1:8771, read-only, no auth) that bridges AMD's Ryzen Master SDK via
-AMD's own prebuilt CLI. Install once as admin: `tools\install-sidecar-task.ps1`
-(installs the signed AMD driver service + the `PulseSensorSidecar` logon task).
-When the sidecar or driver is absent, `cpu.temperature` is `null` — clients
+`cpu.temperature` from an optional **elevated helper** on 127.0.0.1:8771
+(read-only, no auth). There are two, with the same `/sensors` answer:
+
+- The website build's own, `CoreGauge.exe --cpu-temp-helper` (`src/cputemp.rs`),
+  which reads Ryzen and Intel CPUs through the PawnIO driver. The app offers it
+  when there is no temperature. Never in the Microsoft Store build: see
+  `packaging/README.md`.
+- `sensor_sidecar.py`, which bridges AMD's Ryzen Master SDK via AMD's own
+  prebuilt CLI. Install once as admin: `tools\install-sidecar-task.ps1`
+  (installs the signed AMD driver service + the `PulseSensorSidecar` logon task).
+
+When there is no helper or driver, `cpu.temperature` is `null` — clients
 display "n/a". Wire protocol is unchanged; this is purely a data-source note.
 
 ## Security notes

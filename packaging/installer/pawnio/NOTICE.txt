@@ -1,0 +1,9 @@
+AMDFamily17.bin and IntelMSR.bin are modules for the PawnIO driver. They read
+the CPU's temperature sensor. They are not part of CoreGauge: they were written
+by namazso and contributors, and are licensed under the GNU Lesser General
+Public License 2.1 (LGPL-2.1.txt), version 0.2.12, unmodified.
+
+Source code: https://github.com/namazso/PawnIO.Modules/tree/0.2.12
+
+They do nothing until you install PawnIO (https://pawnio.eu) and turn on CPU
+temperature in CoreGauge.
