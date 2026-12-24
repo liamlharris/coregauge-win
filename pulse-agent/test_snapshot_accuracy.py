@@ -78,14 +78,14 @@ print(f"env: {platform.node()} | {CORES} cores | "
 # ------------------------------------------------- 1. schema + static identity
 s0 = snapshot()
 for k in ("schema", "timestamp", "pcName", "osVersion", "uptime", "cpu", "gpu",
-          "memory", "disk", "network", "processes"):
+          "gpus", "memory", "disk", "network", "processes"):
     assert k in s0, f"missing top-level key {k}"
 assert isinstance(s0["cpu"], dict) and isinstance(s0["memory"], dict)
 assert isinstance(s0["disk"], dict) and isinstance(s0["network"], dict)
 assert isinstance(s0["processes"], list)
 assert s0["gpu"] is None or isinstance(s0["gpu"], dict)
 assert s0["schema"] == 1, f"schema version {s0['schema']!r}"
-ok("schema: all 11 top-level keys + schema==1, container types correct")
+ok("schema: all 12 top-level keys + schema==1, container types correct")
 
 assert s0["pcName"] == platform.node(), f"pcName {s0['pcName']!r}"
 ok("pcName matches platform.node()", s0["pcName"])
@@ -146,13 +146,12 @@ if g is not None:
         assert k in g, f"gpu missing {k}"
     assert finite(g["usage"]) and 0.0 <= g["usage"] <= 100.0
     assert g["temperature"] is None or -40.0 <= g["temperature"] <= 120.0
-    assert g["memoryTotalGB"] > 0
     assert g["memoryUsedGB"] <= g["memoryTotalGB"] + 0.01
     assert isinstance(g["name"], str) and g["name"].strip()
-    ok("gpu shape/ranges plausible (nvidia-smi fields)",
+    ok("gpu shape/ranges plausible",
        f"{g['name']}: {g['usage']}% {g['memoryUsedGB']}/{g['memoryTotalGB']} GB")
 else:
-    ok("gpu null (no NVIDIA / nvidia-smi unavailable)")
+    ok("gpu null (no GPU the agent can read)")
 
 # gpu memory total cross-check against nvidia-smi directly (if reachable)
 try:

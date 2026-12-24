@@ -11,12 +11,27 @@ pub struct Snapshot {
     pub os_version: Option<String>,
     pub uptime: Option<f64>,
     pub cpu: Option<Cpu>,
+    /// The main GPU.
     pub gpu: Option<Gpu>,
+    /// Every GPU, the main one first. Empty from older agents.
+    #[serde(default)]
+    pub gpus: Vec<Gpu>,
     pub memory: Option<Memory>,
     pub disk: Option<Disk>,
     pub network: Option<Network>,
     #[serde(default)]
     pub processes: Vec<Process>,
+}
+
+impl Snapshot {
+    /// Every GPU, the main one first, whatever the agent's age.
+    pub fn all_gpus(&self) -> Vec<&Gpu> {
+        if self.gpus.is_empty() {
+            self.gpu.iter().collect()
+        } else {
+            self.gpus.iter().collect()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -28,13 +43,14 @@ pub struct Cpu {
     pub cores: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gpu {
     pub usage: Option<f64>,
     pub temperature: Option<f64>,
     #[serde(rename = "memoryUsedGB")]
     pub memory_used_gb: Option<f64>,
+    /// 0 = not reported (integrated GPUs share the PC's memory).
     #[serde(rename = "memoryTotalGB")]
     pub memory_total_gb: Option<f64>,
     #[serde(rename = "powerW")]
