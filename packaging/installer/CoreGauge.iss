@@ -1,5 +1,6 @@
 ; CoreGauge-Setup.exe: per-user installer (no admin), also used for self-updates.
-; Needs /DAppVersion=x.y.z /DAppExe=<CoreGauge.exe> /DAgentDir=<folder with CoreGaugeAgent.exe>.
+; Needs /DAppVersion=x.y.z /DAppExe=<CoreGauge.exe> /DAgentDir=<folder with CoreGaugeAgent.exe>
+; /DPawnioDir=<folder filled by get_pawnio_modules.ps1>.
 ; src/update.rs runs it with /VERYSILENT /RELAUNCH=window|tray.
 #define Root AddBackslash(SourcePath) + "..\.."
 
@@ -45,6 +46,8 @@ Type: files; Name: "{app}\pulse-agent\PulseAgent.exe"
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#AgentDir}\*"; DestDir: "{app}\pulse-agent"; Flags: ignoreversion recursesubdirs createallsubdirs
+; For CPU temperature (src/cputemp.rs). Not in the Store package, see packaging/README.md.
+Source: "{#PawnioDir}\*"; DestDir: "{app}\pawnio"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\CoreGauge"; Filename: "{app}\CoreGauge.exe"
@@ -239,10 +242,14 @@ end;
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   Value: String;
+  Code: Integer;
 begin
   if Step <> usUninstall then
     exit;
   StopProcesses(False);
+  { Set up by the app as administrator, so removing it takes one too. }
+  if DirExists(ExpandConstant('{commonpf64}\CoreGauge CPU temperature')) then
+    ShellExec('runas', ExpandConstant('{app}\CoreGauge.exe'), '--remove-cpu-temp', '', SW_HIDE, ewWaitUntilTerminated, Code);
   { The app's own switch may have written this after setup ran. }
   if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'CoreGauge', Value)
     and (Pos(Lowercase(ExpandConstant('{app}\')), Lowercase(Value)) > 0) then

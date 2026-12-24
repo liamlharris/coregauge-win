@@ -60,6 +60,7 @@ try {
     Check 'installed version is registered' ((Setup-Version) -eq $oldVersion)
     Check 'portable agent was stopped' (-not (Get-Process CoreGaugeAgent, PulseAgent -ErrorAction Ignore))
     Check 'Start menu shortcut' (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\CoreGauge.lnk")
+    Check 'the CPU sensor modules and their licence are there' (@('AMDFamily17.bin', 'IntelMSR.bin', 'NOTICE.txt', 'LGPL-2.1.txt' | Where-Object { Test-Path "$app\pawnio\$_" }).Count -eq 4)
     Check 'starts at sign-in, in the tray' ((Run-Value) -eq "`"$exe`" --minimized")
 
     # First run against a feed whose checksum is wrong: nothing may be installed.
@@ -107,10 +108,12 @@ try {
     Check 'the sign-in choice survived' (-not (Run-Value))
     Check 'the download was cleaned up' (Wait-For 15 { -not (Test-Path "$env:TEMP\CoreGauge-update") })
 
+    $sensor = Join-Path $env:ProgramFiles 'CoreGauge CPU temperature'
+    Check 'CPU temperature can be turned on' ((Start-Process $exe '--install-cpu-temp' -Wait -PassThru).ExitCode -eq 0 -and (Test-Path $sensor))
     $un = Start-Process (Join-Path $app 'unins000.exe') '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait -PassThru
     Check 'uninstall succeeds' ($un.ExitCode -eq 0)
     Check 'uninstall stops everything' (-not (Get-Process CoreGauge, CoreGaugeAgent, PulseAgent -ErrorAction Ignore))
-    Check 'uninstall leaves nothing behind' (Wait-For 15 { -not (Test-Path $app) })
+    Check 'uninstall leaves nothing behind' (Wait-For 15 { -not (Test-Path $app) -and -not (Test-Path $sensor) })
 
     # An older agent runs from source and holds the port, under its supervisor.
     $source = Join-Path $work 'source agent'

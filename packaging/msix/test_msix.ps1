@@ -43,6 +43,8 @@ try {
     Add-AppxPackage $signed
     $pkg = Get-AppxPackage $name
     Check 'package installs' ($null -ne $pkg)
+    # Store rules: no driver, so none of the CPU temperature offer (packaging/README.md).
+    Check 'the package has no driver modules' (-not (Get-ChildItem $pkg.InstallLocation -Recurse | Where-Object Name -match 'pawnio|AMDFamily|IntelMSR'))
     $rules = Get-NetFirewallApplicationFilter | Where-Object Program -like '*pulse-agent\CoreGaugeAgent.exe'
     Check 'manifest firewall rule registered' ($null -ne $rules)
 
@@ -53,7 +55,8 @@ try {
     $agent = Get-Process CoreGaugeAgent
     Check 'agent runs from the package' ($agent.Path -like "$($pkg.InstallLocation)*")
     $token = (Get-Content (Join-Path $data 'config.json') -Raw | ConvertFrom-Json).token
-    $snap = Invoke-RestMethod http://127.0.0.1:8770/snapshot -Headers @{ 'X-Pulse-Token' = $token }
+    # The agent answers 503 until its first reading is in.
+    $null = Wait-For 20 { $script:snap = Invoke-RestMethod http://127.0.0.1:8770/snapshot -Headers @{ 'X-Pulse-Token' = $token }; $true }
     Check 'snapshot has live CPU, memory and processes' (
         $null -ne $snap.cpu.usage -and $snap.memory.totalGB -gt 0 -and $snap.processes.Count -gt 5)
 

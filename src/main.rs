@@ -6,6 +6,7 @@
 slint::include_modules!();
 
 mod api;
+mod cputemp;
 mod pairing;
 mod store;
 mod update;
@@ -50,6 +51,8 @@ struct Settings {
     auto_update: bool,
     #[serde(default)]
     last_update_check: Option<u64>,
+    /// The CPU temperature pop-up was answered; Setup keeps offering it.
+    cpu_temp_asked: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +72,7 @@ impl Default for Settings {
             remote: false,
             auto_update: true,
             last_update_check: None,
+            cpu_temp_asked: false,
         }
     }
 }
@@ -96,6 +100,19 @@ struct Shared {
     update: Option<update::ReleaseInfo>,
     /// Guards against overlapping update checks and installs.
     checking_update: bool,
+    cpu_temp: CpuTemp,
+}
+
+/// What Setup and the pop-up say about the CPU temperature.
+#[derive(Clone, Default)]
+struct CpuTemp {
+    status: cputemp::Status,
+    /// Why there is no reading although it is on.
+    detail: String,
+    /// Windows is asking for permission.
+    busy: bool,
+    /// Missing long enough to bring it up.
+    prompt: bool,
 }
 
 /// Set a string property only when its text actually changed. Slint re-runs
@@ -305,6 +322,21 @@ fn main() {
             }
         }
         return;
+    }
+    // CPU temperature through PawnIO, see src/cputemp.rs. The first two run as
+    // administrator, the last one as a scheduled task.
+    for (flag, run) in [
+        ("--install-cpu-temp", cputemp::install as fn() -> Result<(), String>),
+        ("--remove-cpu-temp", cputemp::remove),
+        ("--cpu-temp-helper", cputemp::run_helper),
+    ] {
+        if std::env::args().any(|a| a == flag) {
+            if let Err(e) = run() {
+                eprintln!("{flag}: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
     if std::env::args().any(|a| a == "--check-update") {
         check_update_cli();
@@ -855,6 +887,8 @@ fn main() {
         });
     }
 
+    hook_cpu_temp(&ui, &settings, &shared);
+
     // ---- system tray icon ----
     // Closing the main window HIDES it (Slint's default close response); the
     // visible tray icon keeps the event loop alive, so polling continues while
@@ -963,6 +997,8 @@ fn main() {
                     set_str_if_changed!(ui, get_action_msg, set_action_msg, "");
                 }
             }
+
+            show_cpu_temp(&ui, &sh.cpu_temp);
 
             // Header address line: local mode shows THIS PC's LAN address (the
             // one the phone connects to); remote mode shows the watched PC.
@@ -1346,6 +1382,102 @@ fn hook_kill_confirm_ui(ui: &AppWindow, shared: Arc<Mutex<Shared>>) {
 }
 
 /// --ui-power: open the power menu overlay.
+/// CPU temperature through the PawnIO driver: watch whether it is missing and
+/// wire up the buttons. Does nothing in the Store build.
+fn hook_cpu_temp(ui: &AppWindow, settings: &Arc<Mutex<Settings>>, shared: &Arc<Mutex<Shared>>) {
+    if !cputemp::available() {
+        return;
+    }
+    {
+        let (settings, shared) = (settings.clone(), shared.clone());
+        std::thread::spawn(move || {
+            let mut missing_since: Option<Instant> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let (remote, asked) = {
+                    let s = settings.lock().unwrap();
+                    (s.remote, s.cpu_temp_asked)
+                };
+                let (connected, reading) = {
+                    let sh = shared.lock().unwrap();
+                    let cpu = sh.latest.as_ref().and_then(|s| s.cpu.as_ref());
+                    (sh.connected, cpu.is_some_and(|c| c.temperature.is_some()))
+                };
+                if !remote && !connected {
+                    missing_since = None;
+                    continue;
+                }
+                let status = if remote { cputemp::Status::Hidden } else { cputemp::status(reading) };
+                let detail = match status {
+                    cputemp::Status::On if !reading => cputemp::helper_detail().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                missing_since = match status {
+                    cputemp::Status::NeedsDriver | cputemp::Status::ReadyToTurnOn => {
+                        missing_since.or_else(|| Some(Instant::now()))
+                    }
+                    _ => None,
+                };
+                let mut sh = shared.lock().unwrap();
+                sh.cpu_temp.status = status;
+                sh.cpu_temp.detail = detail;
+                sh.cpu_temp.prompt =
+                    !asked && missing_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(30));
+            }
+        });
+    }
+    ui.on_cpu_temp_download(|| update::open_url(cputemp::DOWNLOAD_URL));
+    {
+        let (settings, shared) = (settings.clone(), shared.clone());
+        ui.on_cpu_temp_not_now(move || cpu_temp_answered(&settings, &shared));
+    }
+    let change = |flag: &'static str, done: &'static str| {
+        let (settings, shared) = (settings.clone(), shared.clone());
+        move || {
+            shared.lock().unwrap().cpu_temp.busy = true;
+            let (settings, shared) = (settings.clone(), shared.clone());
+            std::thread::spawn(move || {
+                let msg = match cputemp::run_as_admin(flag) {
+                    Ok(()) => {
+                        cpu_temp_answered(&settings, &shared);
+                        done.to_string()
+                    }
+                    Err(e) => format!("CPU temperature wasn't changed. {e}"),
+                };
+                let mut sh = shared.lock().unwrap();
+                sh.cpu_temp.busy = false;
+                sh.notice = Some(msg.clone());
+                sh.action_msg = Some((msg, Instant::now() + Duration::from_secs(8)));
+            });
+        }
+    };
+    ui.on_cpu_temp_turn_on(change("--install-cpu-temp", "CPU temperature is on."));
+    ui.on_cpu_temp_turn_off(change("--remove-cpu-temp", "CPU temperature is off."));
+}
+
+fn cpu_temp_answered(settings: &Arc<Mutex<Settings>>, shared: &Arc<Mutex<Shared>>) {
+    let saved = {
+        let mut s = settings.lock().unwrap();
+        s.cpu_temp_asked = true;
+        s.clone()
+    };
+    let _ = persist_settings(&saved);
+    shared.lock().unwrap().cpu_temp.prompt = false;
+}
+
+fn show_cpu_temp(ui: &AppWindow, state: &CpuTemp) {
+    let status = match state.status {
+        cputemp::Status::Hidden => "",
+        cputemp::Status::NeedsDriver => "driver",
+        cputemp::Status::ReadyToTurnOn => "turn-on",
+        cputemp::Status::On => "on",
+    };
+    set_str_if_changed!(ui, get_cpu_temp_state, set_cpu_temp_state, status);
+    set_str_if_changed!(ui, get_cpu_temp_detail, set_cpu_temp_detail, state.detail.as_str());
+    ui.set_cpu_temp_busy(state.busy);
+    ui.set_show_cpu_temp(state.prompt);
+}
+
 fn hook_power(ui: &AppWindow) {
     after_delay(ui, 1500, |ui| {
         ui.set_show_power(true);
@@ -1453,6 +1585,7 @@ fn settings_json(s: &Settings) -> serde_json::Value {
         "host": s.host, "poll_ms": s.poll_ms,
         "start_with_windows": s.start_with_windows, "light_theme": s.light_theme,
         "remote": s.remote, "auto_update": s.auto_update, "last_update_check": s.last_update_check,
+        "cpu_temp_asked": s.cpu_temp_asked,
     });
     // Local mode takes port/token from the agent's config.json; never pin a copy.
     if s.remote {
@@ -1719,6 +1852,9 @@ fn discover_settings_from(
         }
         if let Some(ts) = v.get("last_update_check").and_then(|x| x.as_u64()) {
             out.last_update_check = Some(ts);
+        }
+        if let Some(a) = v.get("cpu_temp_asked").and_then(|x| x.as_bool()) {
+            out.cpu_temp_asked = a;
         }
     }
     // Local mode: the agent's config.json is authoritative, so a stale token in
@@ -2289,7 +2425,7 @@ mod tests {
         std::fs::create_dir_all(&exe_dir).unwrap();
         std::fs::write(
             exe_dir.join("coregauge.json"),
-            r#"{"remote":true,"host":"10.0.0.7","port":9002,"token":"remote-tok"}"#,
+            r#"{"remote":true,"host":"10.0.0.7","port":9002,"token":"remote-tok","cpu_temp_asked":true}"#,
         )
         .unwrap();
         std::fs::write(exe_dir.join("config.json"), r#"{"port":8770,"token":"agent-tok"}"#)
@@ -2300,6 +2436,7 @@ mod tests {
         let j = settings_json(&s);
         assert_eq!(j["token"], "remote-tok");
         assert_eq!(j["port"], 9002);
+        assert_eq!(j["cpu_temp_asked"], true, "the pop-up must not come back");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -284,6 +284,43 @@ component BarCard inherits Rectangle {
     }
 }
 
+/// What to do about a missing CPU temperature: the same text in Settings and
+/// in the pop-up. Never shown in the Microsoft Store build.
+component CpuTempOffer inherits VerticalLayout {
+    in property <string> state; // "driver" | "turn-on" | "on"
+    in property <string> detail;
+    in property <bool> busy;
+    in property <color> sub-color;
+    in property <length> text-size: 11px;
+    callback download();
+    callback turn-on();
+    callback turn-off();
+    spacing: 10px;
+    Text {
+        text: root.state == "driver" ? "Windows doesn't share this PC's CPU temperature with apps. CoreGauge can read it with PawnIO, a free, signed driver by another developer (pawnio.eu). Download it, run its installer, then come back here."
+            : root.state == "turn-on" ? "PawnIO is installed. Windows asks for your permission once, because only administrators may read the sensor."
+            : root.detail != "" ? "On, but there is no reading yet: " + root.detail
+            : "On, read with the PawnIO driver.";
+        color: root.sub-color;
+        font-size: root.text-size;
+        wrap: word-wrap;
+    }
+    if root.state == "driver" : Text {
+        text: "Some games' anti-cheat software doesn't accept drivers like this one.";
+        color: root.sub-color;
+        font-size: root.text-size;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        @children
+        Rectangle { horizontal-stretch: 1; }
+        if root.state == "driver" : Button { text: "Download PawnIO"; primary: true; clicked => { root.download(); } }
+        if root.state == "turn-on" : Button { text: root.busy ? "Waiting for Windows…" : "Turn on"; primary: true; enabled: !root.busy; clicked => { root.turn-on(); } }
+        if root.state == "on" : Button { text: root.busy ? "Waiting for Windows…" : "Turn off"; enabled: !root.busy; clicked => { root.turn-off(); } }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "CoreGauge";
     icon: @image-url("tray-icon.png");
@@ -400,10 +437,20 @@ export component AppWindow inherits Window {
     /// Installed by CoreGauge-Setup.exe: updates install themselves unless turned off.
     in property <bool> self-updating: false;
     in-out property <bool> cfg-auto-update: true;
+    /// CPU temperature through the PawnIO driver, see src/cputemp.rs.
+    /// "" = nothing to offer, which is always so in the Store build.
+    in property <string> cpu-temp-state: "";
+    in property <string> cpu-temp-detail: "";
+    in property <bool> cpu-temp-busy: false;
+    in property <bool> show-cpu-temp: false;
 
     callback save-setup();
     callback test-connection();
     callback toggle-setup(bool);
+    callback cpu-temp-download();
+    callback cpu-temp-turn-on();
+    callback cpu-temp-turn-off();
+    callback cpu-temp-not-now();
     callback quit-app();
     callback open-update();
     callback check-updates();
@@ -1116,6 +1163,25 @@ export component AppWindow inherits Window {
                                     Switch { checked <=> root.cfg-auto-update; }
                                 }
                                 if root.self-updating : Text { text: "Installs new versions in the background and restarts CoreGauge."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                if root.cpu-temp-state != "" : Rectangle {
+                                    background: root.pal-track.with-alpha(0.35);
+                                    border-radius: 14px;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Text { text: "CPU temperature"; font-size: 13px; font-weight: 700; color: root.pal-text; }
+                                        CpuTempOffer {
+                                            state: root.cpu-temp-state;
+                                            detail: root.cpu-temp-detail;
+                                            busy: root.cpu-temp-busy;
+                                            sub-color: root.pal-text-2;
+                                            text-size: 10px;
+                                            download => { root.cpu-temp-download(); }
+                                            turn-on => { root.cpu-temp-turn-on(); }
+                                            turn-off => { root.cpu-temp-turn-off(); }
+                                        }
+                                    }
+                                }
                                 HorizontalBox {
                                     spacing: 8px;
                                     Text { text: "CoreGauge " + root.app-version; color: root.pal-text-2; font-size: 12px; }
@@ -1134,6 +1200,50 @@ export component AppWindow inherits Window {
                             Rectangle { horizontal-stretch: 1; }
                             Button { text: "Close"; clicked => { root.toggle-setup(false); } }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ================= CPU temperature offer =================
+    if root.show-cpu-temp && root.cpu-temp-state != "" && !root.show-setup : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.pal-scrim;
+        TouchArea { } // the dashboard behind must not react
+        VerticalBox {
+            width: 100%;
+            height: 100%;
+            alignment: center;
+            HorizontalBox {
+                width: 100%;
+                alignment: center;
+                Rectangle {
+                    width: min(430px, root.width - 32px);
+                    background: root.pal-card;
+                    border-radius: 20px;
+                    border-width: 1px;
+                    border-color: root.pal-card-border;
+                    VerticalBox {
+                        padding: 22px;
+                        spacing: 12px;
+                        Text {
+                            text: root.cpu-temp-state == "driver" ? "See your CPU temperature?" : "Turn on CPU temperature";
+                            font-size: 18px; font-weight: 700; color: root.pal-text;
+                        }
+                        CpuTempOffer {
+                            state: root.cpu-temp-state;
+                            detail: root.cpu-temp-detail;
+                            busy: root.cpu-temp-busy;
+                            sub-color: root.pal-text-2;
+                            text-size: 12px;
+                            download => { root.cpu-temp-download(); }
+                            turn-on => { root.cpu-temp-turn-on(); }
+                            turn-off => { root.cpu-temp-turn-off(); }
+                            Button { text: "Not now"; clicked => { root.cpu-temp-not-now(); } }
+                        }
+                        Text { text: "You can also do this later under Setup."; color: root.pal-text-2; font-size: 10px; }
                     }
                 }
             }

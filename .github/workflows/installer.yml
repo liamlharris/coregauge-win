@@ -43,6 +43,11 @@ jobs:
         run: |
           python -m pip install --quiet -r packaging/msix/requirements.txt
           python pulse-agent/test_gpus.py
+      - name: CPU temperature with the real PawnIO driver
+        run: |
+          cargo build --locked
+          packaging/installer/get_pawnio_modules.ps1 -OutDir target\debug\pawnio
+          packaging/installer/test_cputemp.ps1 -Exe "$PWD\target\debug\CoreGauge.exe"
 
   app:
     runs-on: windows-latest
@@ -91,10 +96,11 @@ jobs:
           if ($env:GITHUB_REF -like 'refs/tags/*' -and $env:GITHUB_REF_NAME -ne "v$version") {
             throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml"
           }
+          packaging/installer/get_pawnio_modules.ps1 -OutDir pawnio
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           foreach ($b in @(@('current', $version, 'dist'), @('newer', $env:NEWER_VERSION, 'newer'))) {
             & $iscc /Qp "/DAppVersion=$($b[1])" "/DAppExe=$PWD\apps\app-$($b[0])\CoreGauge.exe" `
-              "/DAgentDir=$PWD\pulse-agent\dist\CoreGaugeAgent" "/O$PWD\$($b[2])" packaging\installer\CoreGauge.iss
+              "/DAgentDir=$PWD\pulse-agent\dist\CoreGaugeAgent" "/DPawnioDir=$PWD\pawnio" "/O$PWD\$($b[2])" packaging\installer\CoreGauge.iss
             if ($LASTEXITCODE) { throw 'Inno Setup failed' }
           }
           $hash = (Get-FileHash dist\CoreGauge-Setup.exe -Algorithm SHA256).Hash.ToLower()

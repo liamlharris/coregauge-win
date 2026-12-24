@@ -2,6 +2,8 @@
 
 Unified Windows Host + Client package combining the [CoreGauge monitoring agent](pulse-agent/README.md) (`pulse-agent/`) and the lightweight Rust/Slint GUI (`CoreGauge.exe`). Matches the iOS/Mac/Linux CoreGauge UI (circular usage gauges, temperature pills, history sparklines, Dashboard/Processes/Power tabs, dark & light themes), while the bundled agent serves both this UI and the mobile/Mac/Linux clients over the LAN. Single small GUI exe (~12 MB), ~12 MB RAM steady-state, no runtime dependencies.
 
+**[Download CoreGauge-Setup.exe](https://github.com/liamlharris/coregauge-win/releases/latest/download/CoreGauge-Setup.exe)** (Windows 10 or 11, always the latest release)
+
 ## Quick start (Host + Client PC)
 
 1. Run `CoreGauge.exe` from the packaged folder (next to `CoreGaugeAgent.exe` or `pulse-agent/`), or anywhere on a machine that can reach a remote agent over the LAN.
@@ -53,6 +55,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\package-client.ps1 -Cl
 ```
 
 Output: `dist\CoreGauge-client.zip`. `-Smoke` runs `--smoke` against the local agent first and refuses to pack on failure.
+
+## Store and website builds
+
+They differ in updates and in CPU temperature: see [packaging/README.md](packaging/README.md).
 
 ## Microsoft Store package
 

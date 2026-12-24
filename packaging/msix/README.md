@@ -41,4 +41,4 @@ For an update, raise `version` in `Cargo.toml` first: the Store refuses a versio
 - The GitHub update check is off; the Store updates the app.
 - Opening the app again shows the running window instead of starting a second copy.
 - Quit also stops the agent. Closing the window keeps both running in the tray.
-- The CPU temperature sidecar is not included: it needs AMD's driver and an elevated task, so CPU temperature shows only where Windows exposes it.
+- CPU temperature shows only where Windows exposes it. The driver that the website build offers is never mentioned here, see [Two Windows builds](../README.md).
