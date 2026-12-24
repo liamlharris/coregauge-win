@@ -2864,7 +2864,7 @@ class Handler(BaseHTTPRequestHandler):
                     }
             relay = getattr(self.server, "relay", None)
             if relay is not None:
-                if "features" in payload:
+                if "features" in payload and relay.takes_alerts:
                     payload["features"].append("alertEvents")
                 # Additive relay advertisement (PROTOCOL.md): the key is
                 # present only when relayEnabled — its absence is the
@@ -3551,6 +3551,9 @@ class RelayClient(threading.Thread):
         self._wlock = threading.Lock()
         self._entitlement = None  # relay-pushed Premium state, see _note_entitlement
         self._events = {}  # alert events by kind, until the relay acks them
+        # Said by the relay on every connection. Until it does, nothing about
+        # this PC is sent that a paired device didn't ask for.
+        self.takes_alerts = False
 
     def notify(self, event):
         """Send an alert event to the relay, which tells the paired phones
@@ -3565,8 +3568,8 @@ class RelayClient(threading.Thread):
                 self._events.pop(kind, None)
                 continue
             sock, ent = self._sock, self._entitlement
-            if sock is None or not (ent and ent["entitled"]):
-                continue  # sent when the relay says "entitled", which follows every connect
+            if sock is None or not self.takes_alerts or not (ent and ent["entitled"]):
+                continue  # sent when the relay says it takes them, which follows every connect
             try:
                 with self._wlock:
                     _ws_send(sock, 1, json.dumps({"type": "event", **event}).encode())
@@ -3609,6 +3612,7 @@ class RelayClient(threading.Thread):
         if old is None or old["entitled"] != ent or old["mode"] != mode:
             log(f"relay: premium {'active' if ent else 'inactive'} (mode={mode}"
                 f"{', expires ' + new['expires'] if new['expires'] else ''})")
+        self.takes_alerts = fr.get("alerts") is True
         self._send_events()
         return True
 
@@ -3692,6 +3696,7 @@ class RelayClient(threading.Thread):
         # A relay without entitlement pushes sends none: per-connection state,
         # so a reconnect never shows a cached Premium against an older relay.
         self._entitlement = None
+        self.takes_alerts = False
         self._sock = sock
         log("relay: connected")
         try:

@@ -176,7 +176,7 @@ def main():
             check("secret file is 0600", oct(os.stat(os.path.join(tmp, "relay_secret.json")).st_mode & 0o777) == "0o600")
         h1 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT_ON}/health", timeout=5).read())
         check("relay enabled: /health advertises relay.connected=true", h1.get("relay", {}).get("connected") is True, h1)
-        check("relay enabled: /health features say the PC reports alerts", h1["features"] == ["history", "alertEvents"], h1)
+        check("a relay that didn't ask for alerts: /health doesn't offer them", h1["features"] == ["history"], h1)
         r = fr.call("GET", "/snapshot?limit=5", {"X-Pulse-Token": TOK})
         check("snapshot via relay -> 200 real snapshot", r["status"] == 200 and "cpu" in json.loads(r["body"]), r)
         r = fr.call("GET", "/snapshot", {"X-Pulse-Token": "wrong"})
@@ -239,6 +239,11 @@ def main():
         exp = "2027-01-21T00:00:00Z"
         push({"type": "entitlement", "mode": "enforced", "entitled": True, "expires": exp})
         check("entitlement push -> /health relay.premium", wait_premium({"mode": "enforced", "entitled": True, "expires": exp}))
+        check("today's relay: the PC doesn't offer alerts", health()["features"] == ["history"], health())
+        push({"type": "entitlement", "mode": "enforced", "entitled": True, "expires": None, "alerts": True})
+        check("a relay that takes alerts: /health features say so",
+              wait_premium({"mode": "enforced", "entitled": True, "expires": None})
+              and health()["features"] == ["history", "alertEvents"], health())
         push({"type": "entitlement", "mode": "bogus", "entitled": "yes"})
         push({"type": "entitlement", "mode": "enforced", "entitled": False, "expires": None})
         check("malformed push ignored, expiry push -> entitled false",
@@ -286,10 +291,15 @@ def main():
             end = time.time() + t
             while time.time() < end and len(fr.events) < n: time.sleep(0.05)
             return list(fr.events)
-        PREMIUM = {"type": "entitlement", "mode": "enforced", "entitled": True, "expires": None}
+        OLD_RELAY = {"type": "entitlement", "mode": "enforced", "entitled": True, "expires": None}
+        PREMIUM = {**OLD_RELAY, "alerts": True}
         ev = {"event": "job", "at": A._rfc3339(time.time()), "part": "gpu", "seconds": 900, "usage": 91.5}
         rc.notify(ev); time.sleep(0.5)
         check("no Premium -> the relay hears nothing", fr.events == [], fr.events)
+        tell(OLD_RELAY); time.sleep(0.5)
+        check("Premium, but a relay without alerts -> it hears nothing", fr.events == [], fr.events)
+        tell({**PREMIUM, "entitled": False}); time.sleep(0.5)
+        check("a relay with alerts, but no Premium -> it hears nothing", fr.events == [], fr.events)
         tell(PREMIUM)
         check("Premium -> the waiting event is sent as one frame", got_events(1) == [{"type": "event", **ev}], fr.events)
         fr.drop(); fr.wait_conns(c0 + 2); time.sleep(0.2); tell(PREMIUM)
