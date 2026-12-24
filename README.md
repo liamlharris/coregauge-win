@@ -104,3 +104,13 @@ All of these exit without opening a window (except the `--ui-*` hooks and `-puls
 - The agent is the source of truth for what may be killed/powered; CoreGauge only mirrors its flags for UX gating. A remote agent still answers 403 when disabled.
 - Destructive actions always go through a confirm dialog; power shutdown/restart always confirm.
 - Never registers anything machine-wide; autostart is per-user (HKCU) only.
+
+## License
+
+Copyright (C) 2026 William Harris
+
+CoreGauge for Windows is free software. You can use, change and share it under the [GNU General Public License, version 3](LICENSE) (`GPL-3.0-only`). It comes with no warranty.
+
+The CoreGauge name and logo are not included. The license gives you no right to use them as your own name or branding (GPL section 7(e)). You can pass on unmodified copies as they are; if you distribute a changed version, give it a different name and icon.
+
+The app is built with [Slint](https://slint.dev), used under GPL-3.0. Other bundled libraries keep their own licenses, all compatible with GPL-3.0.

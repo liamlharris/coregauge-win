@@ -49,3 +49,8 @@ and PC power controls — everything is served by the CoreGauge agent on the PC.
 ## Requirements
 
 Windows 10/11 x64. No runtime dependencies — single exe.
+
+## License
+
+Free software under the GNU General Public License, version 3: see `LICENSE.txt`.
+Source code: https://github.com/liamlharris/coregauge-win
