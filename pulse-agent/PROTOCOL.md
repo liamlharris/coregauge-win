@@ -113,7 +113,7 @@ Mirrors the app's `SystemSnapshot` Swift model 1:1 (keys = Swift property names)
                "io":  {"some": 0.0, "full": null},
                "memory": {"some": 0.0, "full": 0.0}},
   "processes": [
-    {"pid": 8124, "name": "Cyberpunk2077.exe", "cpuUsage": 28.5, "memoryMB": 6952.0, "gpuMemoryMB": 12043.5, "gpuUtilPercent": 28.4, "isSystem": false}
+    {"pid": 8124, "name": "Cyberpunk2077.exe", "cpuUsage": 28.5, "memoryMB": 6952.0, "gpuMemoryMB": 12043.5, "vramMB": 11730.0, "gpuUtilPercent": 28.4, "isSystem": false}
   ]
 }
 ```
@@ -174,7 +174,12 @@ Field notes:
   memory and GPU utilization (deduped, capped at `processListCap`, default 100).
   `cpuUsage` is normalized like Task Manager (0-100 per process). `gpuMemoryMB` =
   dedicated + shared GPU memory in MiB from the Windows PDH "GPU Process Memory"
-  counters (Task Manager's GPU column source). `gpuUtilPercent` = GPU utilization
+  counters (Task Manager's GPU column source). `vramMB` (ADDED 2026-12-25) = the
+  dedicated part of it, in MiB: what clients show as VRAM. 0 when none of it is
+  dedicated, **null** when `gpuMemoryMB` is null. RAM set aside for built-in
+  graphics (under 1 GiB) doesn't count, as in `gpu.memoryTotalGB`. Older agents
+  leave the key out: clients fall back to `gpuMemoryMB`.
+  `gpuUtilPercent` = GPU utilization
   0-100 (Windows PDH "GPU Engine" \Utilization Percentage: per process, each
   engine type's instances are summed and the LARGEST type-sum is reported;
   interval-based — instantaneous at the ~1 Hz live cadence, window average
@@ -204,7 +209,7 @@ Every `/snapshot` payload carries `"schema": <int>` — the version of the snaps
   implement every protocol change in the same iteration).
 - Additive expansion 2026-12-16 (schema STAYS 1): `cpu.perCore`, `gpu.powerW`,
   `memory.swap`, `pressure`, `gpu.throttleReasons` (vocabulary pinned below) —
-  all optional/nullable. Old clients ignore the new
+  all optional/nullable; 2026-12-25: `processes[].vramMB`. Old clients ignore the new
   keys; new clients reading a schema-1 agent see the keys missing and show
   "n/a" (never crash, never block the rest of the dashboard).
 

@@ -1044,7 +1044,7 @@ class DxGpus:
     # instantaneous rate at the ~1 Hz live cadence, a window average at the
     # idle cadence.
     _COUNTERS = (
-        (r"\GPU Process Memory(*)\Dedicated Usage", "mem"),
+        (r"\GPU Process Memory(*)\Dedicated Usage", "own"),
         (r"\GPU Process Memory(*)\Shared Usage", "mem"),
         (r"\GPU Engine(*)\Utilization Percentage", "util"),
         (r"\GPU Adapter Memory(*)\Dedicated Usage", "vram"),
@@ -1054,7 +1054,7 @@ class DxGpus:
         self._clock = clock or time.monotonic
         self._d3dkmt = d3dkmt
         self._lock = threading.Lock()  # PDH handles are not thread-safe
-        self._result = ([], {}, {})
+        self._result = ([], {}, {}, {})
         self._read_at = None
         self._adapters = []
         self._scanned_at = None
@@ -1069,13 +1069,14 @@ class DxGpus:
         self._pdh_logged = set()  # first-failure log keys (mode, handle/path)
 
     def read(self):
-        """(gpus, {pid: MiB}, {pid: busiest engine-type utilization %}); gpus
-        in the /snapshot shape, cards before integrated GPUs, in a fixed order."""
+        """(gpus, {pid: MiB}, {pid: busiest engine-type utilization %}, {pid: MiB
+        on a card}); gpus in the /snapshot shape, cards before integrated GPUs,
+        in a fixed order."""
         with self._lock:
             now = self._clock()
             if self._read_at is not None and now - self._read_at < self._CACHE:
                 return self._result
-            mem, util, vram = self._read_counters(now)
+            mem, util, vram, own = self._read_counters(now)
             try:
                 gpus = self._read_gpus(now, vram)
             except Exception as e:  # a driver quirk must not stop the sampler
@@ -1083,20 +1084,25 @@ class DxGpus:
                 if not self._failed:
                     self._failed = True
                     log(f"AMD/Intel GPU read failed ({e!r}); those GPUs are left out")
-            self._result = (gpus, mem, util)
+            small = {g["luid"] for g in self._adapters if g["vram"] < self._MIN_VRAM}
+            on_card = {}
+            for (pid, luid), mb in own.items():
+                if luid not in small:
+                    on_card[pid] = on_card.get(pid, 0.0) + mb
+            self._result = (gpus, mem, util, on_card)
             self._read_at = self._clock()
             return self._result
 
     def _read_counters(self, now):
-        """({pid: MiB}, {pid: %}, {luid: bytes of its own memory in use});
-        refreshes _usage. The query is opened once and reused. GPU Engine's
+        """({pid: MiB}, {pid: %}, {luid: bytes of its own memory in use},
+        {(pid, luid): MiB of that}); refreshes _usage. The query is opened once and reused. GPU Engine's
         percentage is delta-style: the opening collect only establishes the
         base, so the first cycle returns empty and the next (~1 s later) reads
         real values. Counters that cannot be added (missing set) or whose read
         transiently fails (instance churn) are skipped PER COUNTER and degrade
         independently; only a total query failure disables them all."""
         if win32pdh is None or now < self._pdh_retry_at:
-            return {}, {}, {}
+            return {}, {}, {}, {}
         try:
             opened_now = False
             if self._pdh_query is None:
@@ -1124,8 +1130,8 @@ class DxGpus:
                 # Utilization Percentage) have no valid formatted value
                 # until a SECOND collect establishes the base. This cycle
                 # returns empty; the next (~1 s later) reads real values.
-                return {}, {}, {}
-            mem_out, util_out, vram_out = {}, {}, {}
+                return {}, {}, {}, {}
+            mem_out, util_out, vram_out, own_out = {}, {}, {}, {}
             type_sums = {}  # (pid, engine type) -> summed utilization %
             engines = {}    # (luid, physical adapter, engine) -> summed %
             for mode, handle in self._pdh_counters:
@@ -1155,9 +1161,12 @@ class DxGpus:
                         vram_out[luid] = vram_out.get(luid, 0.0) + val
                     elif pid is None:
                         continue
-                    elif mode == "mem":
+                    elif mode in ("own", "mem"):
                         pid = int(pid)
                         mem_out[pid] = mem_out.get(pid, 0.0) + val / 1048576.0
+                        if mode == "own":
+                            key = (pid, luid)
+                            own_out[key] = own_out.get(key, 0.0) + val / 1048576.0
                     else:
                         key = (int(pid), engtype or "?")
                         type_sums[key] = type_sums.get(key, 0.0) + val
@@ -1168,7 +1177,7 @@ class DxGpus:
                     util_out[pid] = total
             for (luid, _phys, _engine), total in engines.items():
                 self._usage[luid] = max(self._usage.get(luid, 0.0), total)
-            return mem_out, util_out, vram_out
+            return mem_out, util_out, vram_out, own_out
         except Exception as e:
             if self._pdh_query is not None:
                 try:
@@ -1182,7 +1191,7 @@ class DxGpus:
                 self._pdh_failing = True
                 log(f"gpu stats: PDH query unavailable ({e}); no AMD or Intel "
                     "GPU and no per-process GPU data (retrying in 60s)")
-            return {}, {}, {}
+            return {}, {}, {}, {}
 
     def _scan(self, now):
         """Refresh the list of GPUs."""
@@ -1309,7 +1318,8 @@ class Sampler(threading.Thread):
             self._last_collect_mono = self._clock()
 
     def _gpu_process_stats(self):
-        """({pid: GPU MiB}, {pid: busiest engine-type utilization %})."""
+        """({pid: GPU MiB}, {pid: busiest engine-type utilization %}, {pid: MiB
+        on a card})."""
         return self._dx.read()[1:]
 
     # ---- GPUs (polled every ~2 s, cached) ----
@@ -1563,7 +1573,7 @@ class Sampler(threading.Thread):
     def _collect_processes(self):
         now = time.time()
         cores = max(1, psutil.cpu_count(logical=True) or 1)
-        gpu_mem, gpu_util = self._gpu_process_stats()  # ({}, {}) if absent
+        gpu_mem, gpu_util, vram = self._gpu_process_stats()  # all {} if absent
         entries = []
         seen = set()
         for p in psutil.process_iter(["pid", "name"]):
@@ -1591,6 +1601,7 @@ class Sampler(threading.Thread):
                     "cpuUsage": round(cpu, 1),
                     "memoryMB": round(mem_mb, 1),
                     "gpuMemoryMB": _round_gpu_mb(gpu_mem.get(pid)),
+                    "vramMB": _round_gpu_mb(vram.get(pid, 0.0 if pid in gpu_mem else None)),
                     "gpuUtilPercent": _round_gpu_util(gpu_util.get(pid)),
                     "isSystem": pid <= 4 or name.lower() in SYSTEM_NAMES,
                 })
