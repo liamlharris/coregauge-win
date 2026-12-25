@@ -140,6 +140,8 @@ component GaugeCard inherits Rectangle {
     in property <string> title;
     in property <string> value-text: "—";
     in property <string> subtitle: "";
+    /// For text that must not be cut off, such as an error.
+    in property <bool> wrap-subtitle: false;
     in property <string> arc-path: "";
     in property <string> spark-path: "";
     in property <string> temp-text: "";
@@ -211,6 +213,7 @@ component GaugeCard inherits Rectangle {
             min-width: 0px;
             horizontal-stretch: 1;
             overflow: elide;
+            wrap: root.wrap-subtitle ? word-wrap : no-wrap;
         }
 
         for line in root.more : VerticalLayout {
@@ -606,16 +609,17 @@ export component AppWindow inherits Window {
 
         // --- action toast ---
         if root.action-msg != "" : Rectangle {
-            height: 30px;
             border-radius: 15px;
             background: root.pal-card;
             border-width: 1px;
             border-color: root.pal-card-border;
-            HorizontalLayout {
+            VerticalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
-                alignment: center;
-                Text { text: root.action-msg; color: root.pal-warn; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                padding-top: 7px;
+                padding-bottom: 7px;
+                // Wraps: a reason from the agent can be long.
+                Text { text: root.action-msg; color: root.pal-warn; font-size: 12px; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; }
             }
         }
 
@@ -633,6 +637,7 @@ export component AppWindow inherits Window {
                         title: "CPU";
                         value-text: root.cpu-value;
                         subtitle: root.cpu-sub;
+                        wrap-subtitle: !root.connected;  // then it says why
                         arc-path: root.cpu-arc;
                         spark-path: root.cpu-spark;
                         temp-text: root.cpu-temp;
@@ -669,6 +674,7 @@ export component AppWindow inherits Window {
                         title: "CPU";
                         value-text: root.cpu-value;
                         subtitle: root.cpu-sub;
+                        wrap-subtitle: !root.connected;  // then it says why
                         arc-path: root.cpu-arc;
                         spark-path: root.cpu-spark;
                         temp-text: root.cpu-temp;
