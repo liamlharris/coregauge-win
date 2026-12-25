@@ -8,13 +8,12 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [keys, popup]
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
-        run: guide-test/test.ps1
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots
-          path: shots
+        run: guide-test/${{ matrix.part }}.ps1
