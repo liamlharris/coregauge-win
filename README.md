@@ -25,7 +25,7 @@ CoreGauge is a free, open source hardware monitor for Windows 10 and 11. It show
 - **Restart or shut down from another room.** A short countdown gives you time to cancel.
 - **Watch several PCs.** The same app connects to other Windows PCs and to [Linux machines](https://github.com/liamlharris/coregauge-linux) that run CoreGauge.
 
-Everything on your own network is free, with no account and no ads. Checking a PC from a phone away from home is part of [Premium](https://coregauge.app/pricing.html), which is bought in the iPhone app.
+Monitoring and control on your own network are free, with no account and no ads. Checking a PC from a phone away from home is part of [Premium](https://coregauge.app/pricing.html), which is bought in the iPhone app.
 
 ## Good to know before you install
 
