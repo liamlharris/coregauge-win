@@ -3,6 +3,7 @@ config.json
 pulsewin.json
 agent_id.json
 relay_secret.json
+view_key.json
 
 # runtime artifacts
 *.log

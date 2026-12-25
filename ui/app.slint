@@ -429,6 +429,10 @@ export component AppWindow inherits Window {
     in property <string> pair-uri: "";
     in-out property <string> pair-input: "";
     in property <string> pair-match-code: "";
+    in property <image> view-qr;
+    in property <string> view-url: "";
+    in property <string> view-msg: "";
+    in property <bool> view-busy: false;
     in property <string> update-badge: "";
     in property <string> update-status: "";
     in property <string> app-version: "v1.0.0";
@@ -465,6 +469,9 @@ export component AppWindow inherits Window {
     callback back-power();
     callback copy-pair-link();
     callback apply-pair-link();
+    callback make-view-link(renew: bool);
+    callback copy-view-link();
+    callback open-view-link();
 
     // ================= main layout =================
     VerticalLayout {
@@ -1140,6 +1147,48 @@ export component AppWindow inherits Window {
                                             spacing: 8px;
                                             Text { text: root.phone-host + ":" + root.phone-port; color: root.pal-text-2; font-size: 11px; horizontal-alignment: center; }
                                         }
+                                    }
+                                }
+                                Rectangle {
+                                    background: root.pal-track.with-alpha(0.35);
+                                    border-radius: 14px;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Text { text: "View in a browser"; font-size: 13px; font-weight: 700; color: root.pal-text; }
+                                        Text { text: "Shows the PC on your dashboard on any device on your network, without an app. The page can't end programs, restart or shut down. Whoever has the link can see the readings and program names, and a new link ends the old one."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                        if root.view-url == "" : HorizontalLayout {
+                                            alignment: start;
+                                            Button { text: "Show link"; height: 28px; enabled: !root.view-busy; clicked => { root.make-view-link(false); } }
+                                        }
+                                        if root.view-url != "" : HorizontalLayout {
+                                            spacing: 12px;
+                                            Rectangle {
+                                                width: 144px;
+                                                height: 144px;
+                                                border-radius: 10px;
+                                                background: #FFFFFF;
+                                                Image {
+                                                    width: 136px;
+                                                    height: 136px;
+                                                    x: 4px;
+                                                    y: 4px;
+                                                    source: root.view-qr;
+                                                    image-fit: contain;
+                                                    image-rendering: pixelated;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 6px;
+                                                Text { text: root.view-url; color: root.pal-text-2; font-size: 11px; overflow: elide; }
+                                                Button { text: "Copy link"; height: 28px; clicked => { root.copy-view-link(); } }
+                                                Button { text: "Open here"; height: 28px; clicked => { root.open-view-link(); } }
+                                                Button { text: "Make a new link"; height: 28px; enabled: !root.view-busy; clicked => { root.make-view-link(true); } }
+                                            }
+                                        }
+                                        if root.view-msg != "" : Text { text: root.view-msg; color: root.pal-text-2; font-size: 11px; wrap: word-wrap; }
                                     }
                                 }
                                 HorizontalBox {

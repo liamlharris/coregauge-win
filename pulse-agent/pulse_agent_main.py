@@ -174,8 +174,8 @@ def main() -> None:
         print(f"rule '{rule_name(port)}': {'present' if present else 'MISSING'}")
         sys.exit(0 if present else 1)
 
-    if any(a.startswith("--relay-") for a in argv):
-        agent.main()  # one-shot relay CLI (--relay-pair/-devices/-revoke): no firewall prompt or serve banner
+    if any(a.startswith("--relay-") or a.endswith("-link") for a in argv):
+        agent.main()  # one-shot (--relay-pair/-devices/-revoke, --view-link): no firewall prompt or serve banner
         return
 
     ensure_firewall(port)
