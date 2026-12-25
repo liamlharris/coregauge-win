@@ -1,8 +1,44 @@
-# CoreGauge — Windows 2-in-1 Host & Companion
+<p align="center">
+  <img src="Assets/Logo/coregauge-logo-transparent-256.png" alt="CoreGauge logo" width="128" height="128" />
+</p>
 
-Unified Windows Host + Client package combining the [CoreGauge monitoring agent](pulse-agent/README.md) (`pulse-agent/`) and the lightweight Rust/Slint GUI (`CoreGauge.exe`). Matches the iOS/Mac/Linux CoreGauge UI (circular usage gauges, temperature pills, history sparklines, Dashboard/Processes/Power tabs, dark & light themes), while the bundled agent serves both this UI and the mobile/Mac/Linux clients over the LAN. Single small GUI exe (~12 MB), ~12 MB RAM steady-state, no runtime dependencies.
+# CoreGauge for Windows: PC temperature monitor and remote control
+
+CoreGauge is a free, open source hardware monitor for Windows 10 and 11. It shows GPU temperature, GPU and CPU load, VRAM, memory, disk, network and what is using them. From another computer on your network you can watch the same readings, end a frozen game, or restart and shut down the PC. An iPhone app is in beta.
 
 **[Download CoreGauge-Setup.exe](https://github.com/liamlharris/coregauge-win/releases/latest/download/CoreGauge-Setup.exe)** (Windows 10 or 11, always the latest release)
+
+[Website](https://coregauge.app) · [Try the live demo](https://coregauge.app/demo.html) · [How it works](https://coregauge.app/how-it-works.html) · [iPhone beta](https://coregauge.app/beta) · [CoreGauge for Linux](https://github.com/liamlharris/coregauge-linux)
+
+<p align="center">
+  <img src="Assets/Screenshots/dashboard.png" alt="CoreGauge dashboard on Windows with CPU load, GPU load and temperature, VRAM, memory, disk and network" width="400" />
+  <img src="Assets/Screenshots/processes.png" alt="CoreGauge process list on Windows sorted by CPU, with a button to end each process" width="400" />
+</p>
+<p align="center"><sub>The real app, showing sample data.</sub></p>
+
+## What you can do with it
+
+- **Check temperatures while you play.** GPU temperature, load, VRAM and power draw stay visible on a second computer, so nothing covers the game.
+- **End a frozen game when Task Manager won't open.** Pick the process on the other computer and confirm. Windows' own processes are protected.
+- **See what is using your VRAM or CPU.** Sort processes by CPU, memory or GPU.
+- **Keep an eye on a local AI model, render or long build.** Watch GPU load, temperature and VRAM without sitting at the PC. The agent keeps 48 hours of readings.
+- **Restart or shut down from another room.** A short countdown gives you time to cancel.
+- **Watch several PCs.** The same app connects to other Windows PCs and to [Linux machines](https://github.com/liamlharris/coregauge-linux) that run CoreGauge.
+
+Everything on your own network is free, with no account and no ads. Checking a PC from a phone away from home is part of [Premium](https://coregauge.app/pricing.html), which is bought in the iPhone app.
+
+## Good to know before you install
+
+- **CPU temperature:** most desktop PCs don't give it to programs without a driver. CoreGauge then shows n/a and offers [PawnIO](https://pawnio.eu), a free driver by another developer. Everything else works without it.
+- **GPUs:** NVIDIA, AMD and Intel, including several at once. AMD and Intel support is new and was tested with simulated cards only. If yours reads wrong, please [open an issue](https://github.com/liamlharris/coregauge-win/issues).
+- **Windows may warn you about the installer,** because it isn't code-signed yet. Its checksum is on the [release page](https://github.com/liamlharris/coregauge-win/releases/latest).
+- **Relay:** the agent keeps an encrypted connection to our relay so access from a phone away from home can work. Set `relayEnabled` to `false` in the agent's `config.json` to turn it off. The [privacy policy](https://coregauge.app/privacy.html) says what the relay stores.
+
+Questions? See [support](https://coregauge.app/support.html). The rest of this page is for people who want the details or build it themselves.
+
+## How it is built
+
+The Windows package combines the [monitoring agent](pulse-agent/README.md) (`pulse-agent/`) and a lightweight Rust/Slint app (`CoreGauge.exe`). The agent serves this app and the phone, Mac and Linux clients over the local network, with a documented [HTTP/JSON API](https://coregauge.app/docs.html). The app is a single exe (~12 MB) that uses ~12 MB RAM in steady state and needs no runtime.
 
 ## Quick start (Host + Client PC)
 
@@ -33,7 +69,7 @@ Unified Windows Host + Client package combining the [CoreGauge monitoring agent]
 - Toast messages report every kill/power result.
 - **Start with Windows** toggle in Setup — writes the per-user Run key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CoreGauge`, replacing any legacy `PulseWin` value) at the current exe path. The registry is the source of truth; the JSON copy in `coregauge.json` is informational.
 - **Masked token field** — the saved agent token is never shown in the UI (safe for screenshots/screen-sharing); an empty field on save keeps the current token, typing one replaces it.
-- **System tray** — closing the window hides Pulse into the tray (polling keeps running); left-click on the tray icon toggles the window, right-click opens its menu (**Show Pulse** / **Quit**). The in-app Quit button or the tray menu's Quit exits fully. Icon asset: `ui/tray-icon.png`, regenerated by `tools/make_tray_icon.py`.
+- **System tray** — closing the window hides CoreGauge into the tray (polling keeps running); left-click on the tray icon toggles the window, right-click opens its menu (**Show CoreGauge** / **Quit**). The in-app Quit button or the tray menu's Quit exits fully. Icon asset: `ui/tray-icon.png`, regenerated by `tools/make_tray_icon.py`.
 - **Light theme** — the **Light theme** switch in Setup flips the whole interface palette (window, stat cards, dialogs, and the Fluent widget palette — buttons, inputs, switches) between dark and light, applied on **Save** and persisted in `coregauge.json` (`"light_theme": true`). Dark is the default. The OS title bar follows the Windows theme, not the app.
 
 ## Build

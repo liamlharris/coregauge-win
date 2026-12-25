@@ -1,8 +1,9 @@
-# Pulse Windows Agent
+# CoreGauge agent for Windows
 
-Companion agent for **Pulse**, the iPhone app that monitors this PC (CPU/GPU temps +
-usage, RAM, disk, network, top processes with kill, restart/shutdown).
-The Mac-side app lives at `/Users/bill/Desktop/Pulse`.
+The background agent of [CoreGauge for Windows](../README.md). It serves this PC's readings (CPU and
+GPU load, temperatures, memory, disk, network, processes) and its process and power controls to the
+CoreGauge apps. The [CoreGauge installer](https://github.com/liamlharris/coregauge-win/releases/latest)
+includes it. "Pulse" in file names and settings is CoreGauge's earlier name.
 
 ## Status (2026-12-12 overnight)
 
