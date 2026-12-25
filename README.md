@@ -4,11 +4,11 @@
 
 # CoreGauge for Windows: PC temperature monitor and remote control
 
-CoreGauge is a free, open source hardware monitor for Windows 10 and 11. It shows GPU temperature, GPU and CPU load, VRAM, memory, disk, network and what is using them. From another computer on your network you can watch the same readings, end a frozen game, or restart and shut down the PC. An iPhone app is in beta.
+CoreGauge is a free, open source hardware monitor for Windows 10 and 11. It shows GPU temperature, GPU and CPU load, VRAM, memory, disk and network, and which programs use the most CPU, GPU and memory. From another computer on your network you can watch the same readings, end a frozen game, or restart and shut down the PC. An iPhone app is in beta.
 
 **[Download CoreGauge-Setup.exe](https://github.com/liamlharris/coregauge-win/releases/latest/download/CoreGauge-Setup.exe)** (Windows 10 or 11, always the latest release)
 
-[Website](https://coregauge.app) · [Try the live demo](https://coregauge.app/demo.html) · [How it works](https://coregauge.app/how-it-works.html) · [iPhone beta](https://coregauge.app/beta) · [CoreGauge for Linux](https://github.com/liamlharris/coregauge-linux)
+[Website](https://coregauge.app/windows.html) · [Try the live demo](https://coregauge.app/demo.html) · [How it works](https://coregauge.app/how-it-works.html) · [iPhone app (beta)](https://coregauge.app/iphone.html) · [CoreGauge for Linux](https://github.com/liamlharris/coregauge-linux)
 
 <p align="center">
   <img src="Assets/Screenshots/dashboard.png" alt="CoreGauge dashboard on Windows with CPU load, GPU load and temperature, VRAM, memory, disk and network" width="400" />
@@ -20,7 +20,7 @@ CoreGauge is a free, open source hardware monitor for Windows 10 and 11. It show
 
 - **Check temperatures while you play.** GPU temperature, load, VRAM and power draw stay visible on a second computer, so nothing covers the game.
 - **End a frozen game when Task Manager won't open.** Pick the process on the other computer and confirm. Windows' own processes are protected.
-- **See what is using your VRAM or CPU.** Sort processes by CPU, memory or GPU.
+- **See what is using your GPU or CPU.** Sort processes by CPU, memory or GPU.
 - **Keep an eye on a local AI model, render or long build.** Watch GPU load, temperature and VRAM without sitting at the PC. The agent keeps 48 hours of readings.
 - **Restart or shut down from another room.** A short countdown gives you time to cancel.
 - **Watch several PCs.** The same app connects to other Windows PCs and to [Linux machines](https://github.com/liamlharris/coregauge-linux) that run CoreGauge.
@@ -33,6 +33,19 @@ Monitoring and control on your own network are free, with no account and no ads.
 - **GPUs:** NVIDIA, AMD and Intel, including several at once. AMD and Intel support is new and was tested with simulated cards only. If yours reads wrong, please [open an issue](https://github.com/liamlharris/coregauge-win/issues).
 - **Windows may warn you about the installer,** because it isn't code-signed yet. Its checksum is on the [release page](https://github.com/liamlharris/coregauge-win/releases/latest).
 - **Relay:** the agent keeps an encrypted connection to our relay so access from a phone away from home can work. Set `relayEnabled` to `false` in the agent's `config.json` to turn it off. The [privacy policy](https://coregauge.app/privacy.html) says what the relay stores.
+
+## Guides
+
+They cover the free and built-in ways too, not only CoreGauge.
+
+- [Game frozen, Task Manager won't open: how to close it](https://coregauge.app/guides/game-frozen-task-manager-wont-open.html)
+- [CPU temperature not showing in Windows: why, and the fix](https://coregauge.app/guides/cpu-temperature-not-showing-windows.html)
+- [How to monitor PC temps on your phone while gaming](https://coregauge.app/guides/monitor-pc-temperature-on-phone-while-gaming.html)
+- [Check another PC's CPU and GPU temperature over the network](https://coregauge.app/guides/monitor-another-pc-temperature.html)
+- [What is using my VRAM?](https://coregauge.app/guides/what-is-using-my-vram.html)
+- [How to end a process on another PC at home](https://coregauge.app/guides/end-process-on-another-pc.html)
+
+[All guides](https://coregauge.app/guides/)
 
 Questions? See [support](https://coregauge.app/support.html). The rest of this page is for people who want the details or build it themselves.
 
