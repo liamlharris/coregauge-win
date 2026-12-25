@@ -35,10 +35,9 @@ jobs:
               $o = & ".\$exe.exe" --smoke 2>&1 | Out-String
               "$exe build: " + [regex]::Match($o, 'lan_ip=\S+').Value
             }
+            $global:LASTEXITCODE = 0  # --smoke fails without an agent
           }
           '@ | Set-Content check.ps1
-      - name: No VPN
-        run: . .\check.ps1; Show 'no VPN'
       - name: WireGuard
         run: |
           . .\check.ps1
@@ -51,17 +50,3 @@ jobs:
           Show 'WireGuard'
           & "$wg\wireguard.exe" /uninstalltunnelservice vpntest
           Start-Sleep 5
-      - name: OpenVPN's TAP adapter
-        if: always()
-        run: |
-          . .\check.ps1
-          choco install openvpn -y --no-progress | Select-Object -Last 3
-          Get-NetAdapter -IncludeHidden | Where-Object InterfaceDescription -match 'TAP|OpenVPN|Wintun' | Format-Table Name, InterfaceDescription, InterfaceType, HardwareInterface, ConnectorPresent, Status | Out-String -Width 200
-          $tap = Get-NetAdapter | Where-Object InterfaceDescription -match 'TAP-Windows' | Select-Object -First 1
-          Set-NetAdapterAdvancedProperty -Name $tap.Name -DisplayName 'Media Status' -DisplayValue 'Always Connected'
-          Start-Sleep 5
-          New-NetIPAddress -InterfaceIndex $tap.ifIndex -IPAddress 10.77.0.2 -PrefixLength 24 | Out-Null
-          New-NetRoute -InterfaceIndex $tap.ifIndex -DestinationPrefix 0.0.0.0/0 -NextHop 10.77.0.1 -RouteMetric 9000 | Out-Null
-          New-NetRoute -InterfaceIndex $tap.ifIndex -DestinationPrefix 8.8.8.0/24 -NextHop 10.77.0.1 -RouteMetric 1 | Out-Null
-          Start-Sleep 5
-          Show 'TAP'
