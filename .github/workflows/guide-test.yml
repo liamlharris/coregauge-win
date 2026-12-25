@@ -1,0 +1,20 @@
+name: Guide commands test
+# Temporary: runs the commands in the website's gaming guides on a clean Windows machine.
+on:
+  push:
+    branches: [claude/project-thread-6q738b]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: guide-test/test.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
