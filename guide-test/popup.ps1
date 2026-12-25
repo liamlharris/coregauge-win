@@ -49,7 +49,7 @@ $s = Invoke-RestMethod http://127.0.0.1:8770/snapshot -Headers $h
 Section "the PawnIO pop-up"
 Start-Sleep 38
 $p = Get-Process CoreGauge | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
-[W]::MoveWindow($p.MainWindowHandle, 0, 0, 1000, 1140, $true); [W]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep 4; Jpg 'screen'
+[W]::MoveWindow($p.MainWindowHandle, 0, -320, 1000, 1140, $true); [W]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep 4; Jpg 'screen'
 pwsh -NoProfile -File tools\pw_capture.ps1 -TargetPid $p.Id -Out "$PWD\shots\9-popup-window.png"
 
 Emit "$PWD\shots\9-popup-window.png"
