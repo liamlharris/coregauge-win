@@ -276,7 +276,7 @@ class _NoDx:
     """DxGpus on a PC without an AMD or Intel GPU."""
 
     def read(self):
-        return [], {}, {}
+        return [], {}, {}, {}
 
 
 def _run_cycle(s, fake):

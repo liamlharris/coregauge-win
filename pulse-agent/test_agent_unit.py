@@ -86,7 +86,7 @@ try:
 
     proc_lookup = {p: FakeProc(p, c, m) for p, _, c, m in fake_procs}
     sam = _make_sampler({"processListCap": 100, "topPerMetric": 60})
-    with mock.patch.object(sam, "_gpu_process_stats", return_value=({}, {})), \
+    with mock.patch.object(sam, "_gpu_process_stats", return_value=({}, {}, {})), \
          mock.patch("psutil.process_iter", side_effect=lambda *_: make_fake_iter(fake_procs)), \
          mock.patch("psutil.Process", side_effect=lambda pid: proc_lookup[pid]):
         # First call baselines cpu_percent -> 0; second call reads cpu_val
@@ -112,9 +112,10 @@ try:
 
     # Also check GPU active interleaving when GPU fields are non-null
     sam_gpu = _make_sampler({"processListCap": 6, "topPerMetric": 4})
-    gpu_mem = {1148: 4096.0}
+    gpu_mem = {1148: 4096.0, 1000: 60.0}
     gpu_util = {1147: 88.0}
-    with mock.patch.object(sam_gpu, "_gpu_process_stats", return_value=(gpu_mem, gpu_util)), \
+    with mock.patch.object(sam_gpu, "_gpu_process_stats",
+                           return_value=(gpu_mem, gpu_util, {1148: 3500.04})), \
          mock.patch("psutil.process_iter", side_effect=lambda *_: make_fake_iter(fake_procs)), \
          mock.patch("psutil.Process", side_effect=lambda pid: proc_lookup[pid]):
         sam_gpu._collect_processes()
@@ -122,6 +123,11 @@ try:
     gpu_pids = {e["pid"] for e in res_gpu}
     check("GPU active interleave keeps top cpu, mem, gpuMem, gpuUtil under cap=6",
           {1000, 1149, 1148, 1147}.issubset(gpu_pids), gpu_pids)
+    check("a program's VRAM goes out next to all of its GPU memory: 0 when none of "
+          "it is on a card, null when it doesn't use the GPU",
+          {e["pid"]: (e["gpuMemoryMB"], e.get("vramMB", "missing")) for e in res_gpu
+           if e["pid"] in (1148, 1000, 1149)}
+          == {1148: (4096.0, 3500.0), 1000: (60.0, 0.0), 1149: (None, None)}, res_gpu)
 
     # 2. Stale _proc_map on reused PID
     sam_reuse = _make_sampler()
@@ -145,7 +151,7 @@ try:
 
     stale_obj = StaleProc()
     fresh_obj = FreshProc()
-    with mock.patch.object(sam_reuse, "_gpu_process_stats", return_value=({}, {})), \
+    with mock.patch.object(sam_reuse, "_gpu_process_stats", return_value=({}, {}, {})), \
          mock.patch("psutil.process_iter", side_effect=lambda *_: [SimpleNamespace(info={"pid": 555, "name": "reuse.exe"})]), \
          mock.patch("psutil.Process", side_effect=lambda pid: stale_obj if calls["n"] == 0 else fresh_obj):
         sam_reuse._collect_processes()
@@ -197,22 +203,23 @@ try:
             pdh_state["closed"] += 1
 
     with mock.patch.object(agent, "win32pdh", FakeWin32Pdh()):
-        m1, u1 = sam_pdh._gpu_process_stats()
+        m1, u1, v1 = sam_pdh._gpu_process_stats()
         check("PDH fail returns empty and sets 60s retry",
-              m1 == {} and u1 == {} and sam_pdh._dx._pdh_retry_at == 160.0
+              m1 == {} and u1 == {} and v1 == {} and sam_pdh._dx._pdh_retry_at == 160.0
               and sam_pdh._dx._pdh_query is None)
         mono_t[0] = 130.0
         sam_pdh._gpu_process_stats()
         check("PDH does not retry before deadline", pdh_state["open_calls"] == 1)
         pdh_state["fail"] = False
         mono_t[0] = 160.0
-        m2, u2 = sam_pdh._gpu_process_stats()
+        m2, u2, _v2 = sam_pdh._gpu_process_stats()
         check("PDH retries at deadline (base collect)",
               pdh_state["open_calls"] == 2 and m2 == {} and u2 == {})
         mono_t[0] = 161.0
-        m3, u3 = sam_pdh._gpu_process_stats()
+        m3, u3, v3 = sam_pdh._gpu_process_stats()
         check("PDH returns stats on post-warmup collect",
               round(m3[42], 1) == 12.0 and round(u3[42], 1) == 20.0)
+        check("PDH: only dedicated memory counts as VRAM", v3 == {42: 10.0}, v3)
 
     # 4. Sidecar temperature freshness (>10s stale -> None)
     def fake_sidecar_url(payload):

@@ -36,9 +36,9 @@ class FakePdh:
     """win32pdh with scripted counter values."""
     PDH_FMT_DOUBLE = 1
 
-    def __init__(self, engines=None, vram=None, mem=None):
+    def __init__(self, engines=None, vram=None, mem=None, shared=None):
         self.values = {"Engine": engines or {}, "Adapter": vram or {},
-                       "Process": mem or {}}
+                       "Process": mem or {}, "Shared": shared or {}}
         self.broken = set()
         self.opened = 0
 
@@ -62,7 +62,7 @@ class FakePdh:
         kind = path.split()[1].split("(")[0]
         if kind in self.broken:
             raise RuntimeError("instance went away")
-        return {} if "Shared" in path else self.values[kind]
+        return self.values["Shared" if "Shared" in path else kind]
 
 
 class FakeD3dkmt:
@@ -113,10 +113,12 @@ pdh = FakePdh(
         f"pid_12_{luid(2)}_eng_4_engtype_Compute_0": 0.4,
     },
     vram={luid(1): 6 * GIB, luid(2): 3 * GIB, luid(3): 0.25 * GIB},
-    mem={f"pid_11_{luid(1)}": 512 * 1048576.0, f"pid_11_{luid(2)}": 256 * 1048576.0})
+    mem={f"pid_11_{luid(1)}": 512 * 1048576.0, f"pid_11_{luid(2)}": 256 * 1048576.0,
+         f"pid_12_{luid(3)}": 32 * 1048576.0},
+    shared={f"pid_11_{luid(1)}": 100 * 1048576.0, f"pid_12_{luid(3)}": 300 * 1048576.0})
 dx, t, read = reader(FakeD3dkmt(APU, ARC, RX), pdh)
 check("the first read only sets the baseline", read()[0] == [])
-gpus, mem, util = read()
+gpus, mem, util, vram = read()
 check("cards by PCI address, integrated GPU last",
       [g["name"] for g in gpus] == ["AMD Radeon RX 7900 XTX", "Intel Arc B580 Graphics",
                                     "AMD Radeon Graphics"], gpus)
@@ -129,7 +131,9 @@ check("an integrated GPU reports no memory of its own",
 check("temperature, or null without a sensor",
       [g["temperature"] for g in gpus] == [57.0, 48.5, None])
 check("per program: memory over all GPUs, busiest engine type",
-      mem == {11: 768.0} and util == {10: 40.0, 11: 99.9, 12: 0.4}, (mem, util))
+      mem == {11: 868.0, 12: 332.0} and util == {10: 40.0, 11: 99.9, 12: 0.4}, (mem, util))
+check("a program's VRAM leaves out borrowed RAM and the integrated GPU's share",
+      vram == {11: 768.0}, vram)
 KEYS = {"usage", "temperature", "memoryUsedGB", "memoryTotalGB", "name", "powerW",
         "throttleReasons"}
 check("the shape clients expect", all(set(g) == KEYS for g in gpus))
@@ -182,12 +186,13 @@ check("and found again soon under its new id",
 
 print("5. nothing to read")
 dx, t, read = reader(FakeD3dkmt(RX), None)
-check("no pywin32: no GPU, no error", read() == ([], {}, {}) == read())
+check("no pywin32: no GPU, no error", read() == ([], {}, {}, {}) == read())
 broken = FakeD3dkmt(RX)
 broken.adapters = mock.Mock(side_effect=OSError("driver"))
 dx, t, read = reader(broken, FakePdh(mem={f"pid_7_{luid(1)}": 1048576.0}))
 read()
-check("a driver error leaves the program list alone", read() == ([], {7: 1.0}, {}))
+check("a driver error leaves the program list alone",
+      read() == ([], {7: 1.0}, {}, {7: 1.0}))
 
 print("6. several NVIDIA cards, and the snapshot")
 SMI = "NVIDIA RTX A6000, 61, 12, 1024, 49140\nNVIDIA GeForce RTX 3060, 71, 98, 2048, 12288\n"
@@ -204,7 +209,7 @@ def fake_spawn(fields, timeout, clock=None):
 sampler = agent.Sampler({})
 sampler._dx = mock.Mock(read=lambda: ([{
     "usage": 5.0, "temperature": None, "memoryUsedGB": 0.0, "memoryTotalGB": 0.0,
-    "name": "Intel UHD Graphics 770", "powerW": None, "throttleReasons": None}], {}, {}))
+    "name": "Intel UHD Graphics 770", "powerW": None, "throttleReasons": None}], {}, {}, {}))
 with mock.patch.object(agent, "_gpu_spawn", fake_spawn):
     sampler._poll_gpu(time.monotonic() + 10.0)
     check("every card, NVIDIA first", [g["name"] for g in sampler._gpus] == [
@@ -284,8 +289,9 @@ if os.name == "nt":
     dx = agent.DxGpus()
     dx.read()
     time.sleep(1.2)
-    gpus, mem, util = dx.read()
-    print(f"    read: {gpus}; {len(mem)} programs with GPU memory")
+    gpus, mem, util, vram = dx.read()
+    print(f"    read: {gpus}; {len(mem)} programs with GPU memory, "
+          f"{len(vram)} on a card")
     check("a real read has the right shape", all(set(g) == KEYS for g in gpus), gpus)
     check("nothing failed on the way", not dx._failed)
     check("the English counter call exists", hasattr(win32pdh, "AddEnglishCounter"))
