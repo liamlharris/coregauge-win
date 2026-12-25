@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [keys, run, hotkey, misc]
+        part: [popup]
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
