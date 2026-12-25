@@ -92,7 +92,7 @@ def _restore():
 
 class _FakeSampler:
     _gpus = []
-    _dx = SimpleNamespace(read=lambda: ([], {}, {}))
+    _dx = SimpleNamespace(read=lambda: ([], {}, {}, {}))
     _last_gpu_poll = 0.0
     _pc_name = "test-pc"
     def note_activity(self):

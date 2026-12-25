@@ -209,7 +209,7 @@ def fake_spawn(fields, timeout, clock=None):
 sampler = agent.Sampler({})
 sampler._dx = mock.Mock(read=lambda: ([{
     "usage": 5.0, "temperature": None, "memoryUsedGB": 0.0, "memoryTotalGB": 0.0,
-    "name": "Intel UHD Graphics 770", "powerW": None, "throttleReasons": None}], {}, {}))
+    "name": "Intel UHD Graphics 770", "powerW": None, "throttleReasons": None}], {}, {}, {}))
 with mock.patch.object(agent, "_gpu_spawn", fake_spawn):
     sampler._poll_gpu(time.monotonic() + 10.0)
     check("every card, NVIDIA first", [g["name"] for g in sampler._gpus] == [
