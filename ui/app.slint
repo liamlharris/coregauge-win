@@ -599,16 +599,17 @@ export component AppWindow inherits Window {
 
         // --- action toast ---
         if root.action-msg != "" : Rectangle {
-            height: 30px;
             border-radius: 15px;
             background: root.pal-card;
             border-width: 1px;
             border-color: root.pal-card-border;
-            HorizontalLayout {
+            VerticalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
-                alignment: center;
-                Text { text: root.action-msg; color: root.pal-warn; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                padding-top: 7px;
+                padding-bottom: 7px;
+                // Wraps: a reason from the agent can be long.
+                Text { text: root.action-msg; color: root.pal-warn; font-size: 12px; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; }
             }
         }
 
