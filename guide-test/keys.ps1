@@ -16,7 +16,13 @@ function Type-Text($t) { foreach ($c in $t.ToUpper().ToCharArray()) { $s=$false;
 function Shot($name) { try { $b=[Windows.Forms.SystemInformation]::VirtualScreen; $bmp=[Drawing.Bitmap]::new($b.Width,$b.Height)
     $g=[Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size); $bmp.Save("$PWD\shots\$name.png"); $g.Dispose(); $bmp.Dispose() } catch { "shot $name failed: $_" } }
 function Section($t) { Write-Host "`n===== $t =====" }
-function Start-Hung { Start-Process $game; Start-Sleep 8 }
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class M { [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f,uint x,uint y,uint d,UIntPtr e);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+ public static string Front(){ var s=new System.Text.StringBuilder(200); GetWindowText(GetForegroundWindow(),s,200); return s.ToString(); } }
+"@
+function Start-Hung { Start-Process $game; Start-Sleep 2; [M]::SetCursorPos(500,400) | Out-Null; [M]::mouse_event(2,0,0,0,[UIntPtr]::Zero); [M]::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep 9; "front window: $([M]::Front())" }
 function Alive { [bool](Get-Process HungGame -ErrorAction Ignore) }
 
 
@@ -25,25 +31,13 @@ function Jpg($name) { Shot $name; $i=[Drawing.Image]::FromFile("$PWD\shots\$name
 $game = "$PWD\HungGame.exe"
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /out:$game guide-test\HungGame.cs
 
-Section 'integrity: a normal program against one with higher rights'
-Copy-Item "$env:WINDIR\System32\taskkill.exe" .\tk-medium.exe
-New-Item -ItemType Directory en-US -Force | Out-Null; Copy-Item "$env:WINDIR\System32\en-US\taskkill.exe.mui" en-US\tk-medium.exe.mui
-icacls .\tk-medium.exe /setintegritylevel medium
+
 Start-Hung
-cmd /c '.\tk-medium.exe /F /IM HungGame.exe 2>&1'; Start-Sleep 1; "alive: $(Alive)"
-Section 'Alt+F4'
-Press @(0x12,0x73); Start-Sleep 6; "alive after Alt+F4: $(Alive)"; Jpg 'a-altf4'
-Press @(0x1B); Get-Process HungGame -ErrorAction Ignore | Stop-Process -Force; Start-Sleep 1; Start-Hung
 Section 'Task Manager behind the game'
-Press @(0x11,0x10,0x1B); Start-Sleep 5; "taskmgr running: $([bool](Get-Process Taskmgr -ErrorAction Ignore)), game alive: $(Alive)"; Jpg 'b-ctrl-shift-esc'
+Press @(0x11,0x10,0x1B); Start-Sleep 5; "taskmgr running: $([bool](Get-Process Taskmgr -ErrorAction Ignore)), game alive: $(Alive), front: $([M]::Front())"; Jpg 'b-ctrl-shift-esc'
 Get-Process Taskmgr -ErrorAction Ignore | Stop-Process -Force
 Section 'new desktop'
 Press @(0x5B,0x11,0x44); Start-Sleep 4; Jpg 'c-new-desktop'
 Press @(0x11,0x10,0x1B); Start-Sleep 5; Jpg 'd-new-desktop-taskmgr'
-Get-Process Taskmgr -ErrorAction Ignore | Stop-Process -Force
-Press @(0x5B,0x11,0x73); Start-Sleep 3
-Section 'typing blind into Win+R'
-"alive before: $(Alive)"
-Press @(0x5B,0x52); Start-Sleep 3; Type-Text 'taskkill /f /im hunggame.exe'; Start-Sleep 1; Jpg 'e-blind-run'
-Press @(0x0D); Start-Sleep 4; "alive after: $(Alive)"
+"game alive: $(Alive)"
 exit 0
