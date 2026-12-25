@@ -11,6 +11,7 @@ mod lan;
 mod pairing;
 mod store;
 mod update;
+mod viewlink;
 
 use api::{AgentClient, Gpu, Premium, Snapshot};
 use lan::lan_ip;
@@ -128,6 +129,23 @@ macro_rules! set_str_if_changed {
             $ui.$setter(v);
         }
     }};
+}
+
+/// Put `text` on the clipboard.
+fn copy_text(text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = std::process::Command::new("clip")
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
+    true
 }
 
 /// Show a transient toast in the main window for ~8 s.
@@ -607,6 +625,7 @@ fn main() {
                     ui.set_cfg_token("".into());
                     ui.set_pair_input("".into());
                     ui.set_pair_match_code("".into());
+                    viewlink::reset(&ui);
                     let host = if s.remote { s.host.clone() } else { lan_ip() };
                     if host.is_empty() {
                         ui.set_pair_uri("".into());
@@ -640,16 +659,7 @@ fn main() {
             if uri.is_empty() {
                 return;
             }
-            use std::io::Write;
-            if let Ok(mut child) = std::process::Command::new("clip")
-                .creation_flags(0x0800_0000)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(uri.as_bytes());
-                }
-                let _ = child.wait();
+            if copy_text(&uri) {
                 ui.set_setup_msg("Pairing link copied — paste it on the other device.".into());
             } else {
                 ui.set_setup_msg("Failed to copy pairing link.".into());
@@ -677,6 +687,8 @@ fn main() {
             }
         });
     }
+
+    viewlink::hook(&ui, &settings);
 
     // ---- process kill: confirm dialog, then POST /processes/kill ----
     {

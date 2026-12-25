@@ -102,6 +102,7 @@ begin
   CopyFile(OldDir + '\config.json', NewDir + '\config.json', True);
   CopyFile(OldDir + '\agent_id.json', NewDir + '\agent_id.json', True);
   CopyFile(OldDir + '\relay_secret.json', NewDir + '\relay_secret.json', True);
+  CopyFile(OldDir + '\view_key.json', NewDir + '\view_key.json', True);
 end;
 
 { Folder of our agent when Command runs it from source with Python, else ''. }

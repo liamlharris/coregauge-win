@@ -23,6 +23,7 @@ CoreGauge is a free, open source hardware monitor for Windows 10 and 11. It show
 - **See what is using your GPU or CPU.** Sort processes by CPU, memory or GPU.
 - **Keep an eye on a local AI model, render or long build.** Watch GPU load, temperature and VRAM without sitting at the PC. The agent keeps 48 hours of readings.
 - **Restart or shut down from another room.** A short countdown gives you time to cancel.
+- **Open it in a browser.** Any device on your network can show this PC's readings from a link, with no app. The page is view-only.
 - **Watch several PCs.** The same app connects to other Windows PCs and to [Linux machines](https://github.com/liamlharris/coregauge-linux) that run CoreGauge.
 
 Monitoring and control on your own network are free, with no account and no ads. Checking a PC from a phone away from home is part of [Premium](https://coregauge.app/pricing.html), which is bought in the iPhone app.
@@ -70,7 +71,8 @@ The Windows package combines the [monitoring agent](pulse-agent/README.md) (`pul
 
 4. To monitor another PC instead, open **Setup** in the app, enable **Monitor another PC**, enter host/port/token, and click **Test connection** before saving. The token field never shows the saved secret — leave it empty to keep the current token, or type a new one to replace it.
 5. Remote access (away from the LAN): pair a phone through the relay with `CoreGaugeAgent.exe --relay-pair` (or `python agent.py --relay-pair`) — it prints a 4-digit code and a pairing link/QR. `--relay-devices` lists paired devices; `--relay-revoke <id>` revokes one. Details in [pulse-agent/README.md](pulse-agent/README.md).
-6. Optional: enable **Start with Windows** in Setup (per-user HKCU Run key, no admin needed).
+6. To watch this PC on a device without the app, such as an old tablet or a work laptop: open **Setup**, press **Show link** under **View in a browser**, then scan the QR code or open the link there. The page is view-only and works on your own network. Whoever has the link can see the readings; **Make a new link** ends the old one, and `"webViewer": false` in the agent's `config.json` turns the page off.
+7. Optional: enable **Start with Windows** in Setup (per-user HKCU Run key, no admin needed).
 
 ## Features
 

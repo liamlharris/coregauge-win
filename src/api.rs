@@ -210,6 +210,35 @@ impl AgentClient {
             .read_to_string()
             .map_err(|e| e.to_string())
     }
+
+    /// POST /view-link: the key for the view-only browser page. `renew` makes a
+    /// new one, which ends every link handed out before.
+    pub fn view_key(&self, renew: bool) -> Result<String, String> {
+        let body = serde_json::json!({ "renew": renew }).to_string();
+        let mut resp = self
+            .agent
+            .post(&format!("{}/view-link", self.base))
+            .header("X-Pulse-Token", &self.token)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(404) => "update CoreGauge on that PC first".to_string(),
+                ureq::Error::StatusCode(409) => "the browser page is turned off on that PC".to_string(),
+                ureq::Error::StatusCode(503) => "that PC could not save the link".to_string(),
+                e => friendly(&e),
+            })?;
+        let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        view_key_from(&text).ok_or_else(|| "unexpected answer from the agent".to_string())
+    }
+}
+
+/// The key ends up in a link that gets opened, so it must look like one.
+fn view_key_from(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let key = v.get("key")?.as_str()?;
+    let ok = (16..=64).contains(&key.len())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then(|| key.to_string())
 }
 
 fn friendly(e: &ureq::Error) -> String {
@@ -228,7 +257,7 @@ fn friendly(e: &ureq::Error) -> String {
 }
 #[cfg(test)]
 mod tests {
-    use super::{friendly, Health};
+    use super::{friendly, view_key_from, Health};
 
     #[test]
     fn friendly_goes_by_status_code() {
@@ -236,6 +265,15 @@ mod tests {
         assert!(friendly(&ureq::Error::StatusCode(403)).contains("policy"));
         let e = ureq::Error::BadUri("10.0.0.5:4010".into());
         assert!(!friendly(&e).contains("rejected"));
+    }
+
+    #[test]
+    fn view_key_must_look_like_one() {
+        let ok = r#"{"key": "KPWHCJ37aoK0CAmfnRz_Qw"}"#;
+        assert_eq!(view_key_from(ok).as_deref(), Some("KPWHCJ37aoK0CAmfnRz_Qw"));
+        for bad in [r#"{"key": "short"}"#, r#"{"key": "KPWHCJ37aoK0 & calc.exe"}"#, r#"{"key": 1}"#, "{}", "x"] {
+            assert_eq!(view_key_from(bad), None, "{bad}");
+        }
     }
 
     #[test]
