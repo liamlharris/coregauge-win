@@ -7,11 +7,13 @@ slint::include_modules!();
 
 mod api;
 mod cputemp;
+mod lan;
 mod pairing;
 mod store;
 mod update;
 
 use api::{AgentClient, Gpu, Premium, Snapshot};
+use lan::lan_ip;
 use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::sync::{Arc, Mutex};
@@ -259,20 +261,6 @@ fn sync_color_scheme(ui: &AppWindow) {
     if want_light != have_light {
         ctx.set_color_scheme(if want_light { ColorScheme::Light } else { ColorScheme::Dark });
     }
-}
-
-/// Best-guess LAN IPv4 of THIS machine, via the UDP-connect trick: bind an
-/// ephemeral UDP socket and "connect" it to a public address — the OS picks
-/// the route/source interface WITHOUT sending a packet. Empty when offline.
-fn lan_ip() -> String {
-    use std::net::UdpSocket;
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
-            s.local_addr()
-        })
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_default()
 }
 
 fn main() {
@@ -964,9 +952,8 @@ fn main() {
     // the poller stores a NEW snapshot. With the default 3 s poll, re-rendering
     // identical data at 1 Hz doubled UI churn for nothing.
     let mut last_gen: u64 = u64::MAX;
-    // LAN IP of this PC, resolved once and cached (UDP-connect trick — no
-    // traffic leaves the machine). Retried lazily by the timer when empty
-    // (offline at launch).
+    // LAN IP of this PC, resolved once and cached. Retried lazily by the timer
+    // when empty (offline at launch).
     let mut lan_ip_cached: String = lan_ip();
     let mut lan_ip_resolved_at = Instant::now();
     let ui_timer = Timer::default();
