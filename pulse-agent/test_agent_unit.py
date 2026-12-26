@@ -191,6 +191,8 @@ try:
                 return {luid: 1048576.0}
             if "Dedicated" in handle:
                 return {f"pid_42_{luid}": 10 * 1048576.0}
+            if "Local" in handle:
+                return {f"pid_42_{luid}": 9 * 1048576.0}
             if "Shared" in handle:
                 return {f"pid_42_{luid}": 2 * 1048576.0}
             return {
@@ -219,7 +221,7 @@ try:
         m3, u3, v3 = sam_pdh._gpu_process_stats()
         check("PDH returns stats on post-warmup collect",
               round(m3[42], 1) == 12.0 and round(u3[42], 1) == 20.0)
-        check("PDH: only dedicated memory counts as VRAM", v3 == {42: 10.0}, v3)
+        check("PDH: only memory on the card counts as VRAM", v3 == {42: 9.0}, v3)
 
     # 4. Sidecar temperature freshness (>10s stale -> None)
     def fake_sidecar_url(payload):

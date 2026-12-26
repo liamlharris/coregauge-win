@@ -36,9 +36,9 @@ class FakePdh:
     """win32pdh with scripted counter values."""
     PDH_FMT_DOUBLE = 1
 
-    def __init__(self, engines=None, vram=None, mem=None, shared=None):
+    def __init__(self, engines=None, vram=None, mem=None, shared=None, local=None):
         self.values = {"Engine": engines or {}, "Adapter": vram or {},
-                       "Process": mem or {}, "Shared": shared or {}}
+                       "Process": mem or {}, "Shared": shared or {}, "Local": local}
         self.broken = set()
         self.opened = 0
 
@@ -50,6 +50,8 @@ class FakePdh:
         raise AssertionError("needs the names in Windows' own language")
 
     def AddEnglishCounter(self, query, path):
+        if "Local" in path and self.values["Local"] is None:
+            raise RuntimeError("no such counter")
         return path
 
     def CollectQueryData(self, query):
@@ -62,7 +64,8 @@ class FakePdh:
         kind = path.split()[1].split("(")[0]
         if kind in self.broken:
             raise RuntimeError("instance went away")
-        return self.values["Shared" if "Shared" in path else kind]
+        kind = next((k for k in ("Shared", "Local") if k in path), kind)
+        return self.values[kind]
 
 
 class FakeD3dkmt:
@@ -134,6 +137,20 @@ check("per program: memory over all GPUs, busiest engine type",
       mem == {11: 868.0, 12: 332.0} and util == {10: 40.0, 11: 99.9, 12: 0.4}, (mem, util))
 check("a program's VRAM leaves out borrowed RAM and the integrated GPU's share",
       vram == {11: 768.0}, vram)
+MIB = 1048576.0
+dx, t, read = reader(FakeD3dkmt(APU, RX), FakePdh(
+    # Read from an RTX 5070 Ti with a game open: the overlay's dedicated memory
+    # was over 3 GB, of which it had only 76 MB on the card.
+    mem={f"pid_20_{luid(1)}": 11364 * MIB, f"pid_21_{luid(1)}": 3232 * MIB,
+         f"pid_22_{luid(3)}": 32 * MIB, f"pid_23_{luid(1)}": 64 * MIB},
+    shared={f"pid_21_{luid(1)}": 1 * MIB},
+    local={f"pid_20_{luid(1)}": 11364 * MIB, f"pid_21_{luid(1)}": 76 * MIB,
+           f"pid_22_{luid(3)}": 300 * MIB}))
+read()
+_gpus, mem, _util, vram = read()
+check("a program's VRAM is what it really has on the card, however much Windows calls dedicated",
+      vram == {20: 11364.0, 21: 76.0, 23: 64.0}, vram)
+check("and all of its GPU memory stays what Task Manager shows", mem[21] == 3233.0, mem)
 KEYS = {"usage", "temperature", "memoryUsedGB", "memoryTotalGB", "name", "powerW",
         "throttleReasons"}
 check("the shape clients expect", all(set(g) == KEYS for g in gpus))

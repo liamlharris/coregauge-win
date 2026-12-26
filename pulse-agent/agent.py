@@ -1044,8 +1044,14 @@ class DxGpus:
     # percentage over the real interval between CollectQueryData calls: an
     # instantaneous rate at the ~1 Hz live cadence, a window average at the
     # idle cadence.
+    # A program's own part is the smaller of Dedicated and Local Usage. Windows
+    # can count far too much as dedicated: on an RTX 5070 Ti the programs added
+    # up to 18.3 GB with 13.3 GB in use, and an overlay with 76 MB on the card
+    # showed 3.2 GB. Local Usage fits the card, but on a GPU that shares the
+    # PC's RAM it counts that RAM too.
     _COUNTERS = (
         (r"\GPU Process Memory(*)\Dedicated Usage", "own"),
+        (r"\GPU Process Memory(*)\Local Usage", "local"),
         (r"\GPU Process Memory(*)\Shared Usage", "mem"),
         (r"\GPU Engine(*)\Utilization Percentage", "util"),
         (r"\GPU Adapter Memory(*)\Dedicated Usage", "vram"),
@@ -1132,7 +1138,7 @@ class DxGpus:
                 # until a SECOND collect establishes the base. This cycle
                 # returns empty; the next (~1 s later) reads real values.
                 return {}, {}, {}, {}
-            mem_out, util_out, vram_out, own_out = {}, {}, {}, {}
+            mem_out, util_out, vram_out, own_out, local = {}, {}, {}, {}, {}
             type_sums = {}  # (pid, engine type) -> summed utilization %
             engines = {}    # (luid, physical adapter, engine) -> summed %
             for mode, handle in self._pdh_counters:
@@ -1162,6 +1168,9 @@ class DxGpus:
                         vram_out[luid] = vram_out.get(luid, 0.0) + val
                     elif pid is None:
                         continue
+                    elif mode == "local":
+                        key = (int(pid), luid)
+                        local[key] = local.get(key, 0.0) + val / 1048576.0
                     elif mode in ("own", "mem"):
                         pid = int(pid)
                         mem_out[pid] = mem_out.get(pid, 0.0) + val / 1048576.0
@@ -1178,6 +1187,7 @@ class DxGpus:
                     util_out[pid] = total
             for (luid, _phys, _engine), total in engines.items():
                 self._usage[luid] = max(self._usage.get(luid, 0.0), total)
+            own_out = {key: min(mb, local.get(key, mb)) for key, mb in own_out.items()}
             return mem_out, util_out, vram_out, own_out
         except Exception as e:
             if self._pdh_query is not None:

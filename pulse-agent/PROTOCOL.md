@@ -177,10 +177,13 @@ Field notes:
   `cpuUsage` is normalized like Task Manager (0-100 per process). `gpuMemoryMB` =
   dedicated + shared GPU memory in MiB from the Windows PDH "GPU Process Memory"
   counters (Task Manager's GPU column source). `vramMB` (ADDED 2026-12-25) = the
-  dedicated part of it, in MiB: what clients show as VRAM. 0 when none of it is
-  dedicated, **null** when `gpuMemoryMB` is null. RAM set aside for built-in
-  graphics (under 1 GiB) doesn't count, as in `gpu.memoryTotalGB`. Older agents
-  leave the key out: clients fall back to `gpuMemoryMB`.
+  part of it that is on a graphics card, in MiB: what clients show as VRAM. It is
+  the smaller of the Dedicated and Local Usage counters, because Windows counts
+  far too much as dedicated for some programs. Task Manager shows that higher
+  number. 0 when none of it is on a card, **null** when `gpuMemoryMB` is null.
+  RAM set aside for built-in graphics (under 1 GiB) doesn't count, as in
+  `gpu.memoryTotalGB`. Older agents leave the key out: clients fall back to
+  `gpuMemoryMB`.
   `gpuUtilPercent` = GPU utilization
   0-100 (Windows PDH "GPU Engine" \Utilization Percentage: per process, each
   engine type's instances are summed and the LARGEST type-sum is reported;
