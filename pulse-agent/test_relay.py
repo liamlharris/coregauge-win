@@ -72,6 +72,8 @@ class FakeRelay:
         self.known = True; self.reject_all = False; self.proof = None  # R-5b modes
         self.early = b""  # bytes sent in the same segment as the 101 response
         self.mints = []; self.refuse_mint = False  # POST /agent/device-tokens
+        self.next_mint_id = None  # optional iterator override for deviceTokenId
+        self.deletes = []; self.revoked_ids = set()  # DELETE /agent/device-tokens/<id>
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", RPORT)); self.srv.listen(8)
         self.cv = threading.Condition(); self.replies = {}; self.events = []
@@ -101,8 +103,23 @@ class FakeRelay:
                 while len(rest) < n: rest += c.recv(4096)
                 ok = h.get("authorization") == "Bearer " + "s" * 64 and not self.refuse_mint
                 self.mints.append((h.get("x-agent-id"), json.loads(rest[:n] or b"{}").get("label")))
-                st, body = (b"201 Created", json.dumps({"ok": True, "deviceToken": "d" * 43, "deviceTokenId": len(self.mints)}).encode()) \
+                tid = next(self.next_mint_id) if (ok and self.next_mint_id is not None) else len(self.mints)
+                st, body = (b"201 Created", json.dumps({"ok": True, "deviceToken": "d" * 43, "deviceTokenId": tid}).encode()) \
                     if ok else (b"401 Unauthorized", b'{"error":"invalid agent credentials"}')
+                c.sendall(b"HTTP/1.1 %s\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (st, len(body), body))
+                c.close(); return
+            if line.startswith("DELETE /agent/device-tokens/"):
+                path = line.split()[1]
+                tid_str = path.rsplit("/", 1)[-1]
+                ok = h.get("authorization") == "Bearer " + "s" * 64
+                self.deletes.append((path, h.get("authorization")))
+                if not ok:
+                    st, body = b"401 Unauthorized", b'{"error":"invalid agent credentials"}'
+                elif tid_str in ("11", "12"):
+                    self.revoked_ids.add(int(tid_str))
+                    st, body = b"200 OK", b'{"ok":true}'
+                else:
+                    st, body = b"404 Not Found", b'{"error":"device token not found"}'
                 c.sendall(b"HTTP/1.1 %s\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (st, len(body), body))
                 c.close(); return
             self.auth = (h.get("authorization"), h.get("x-agent-id"))
@@ -266,8 +283,38 @@ def main():
         check("unencodable path -> 400 reply, not a silent timeout", r["status"] == 400, r)
         r = fr.call("GET", "/health")
         check("stream still in sync", r["status"] == 200, r)
+        # --- POST /pair inline mint + scoped POST /relay/device-token -> POST /pair/revoke revokes both on relay ---
+        fr.deletes.clear(); fr.revoked_ids.clear(); fr.next_mint_id = iter([11, 12])
+        def _post_json(path, body, tok=None):
+            hdrs = {"Content-Type": "application/json"}
+            if tok: hdrs["X-Pulse-Token"] = tok
+            req = urllib.request.Request(f"http://127.0.0.1:{PORT_ON}{path}",
+                                         data=json.dumps(body).encode(), method="POST", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        st_ps, j_ps = _post_json("/pair/start", {}, tok=TOK)
+        j_pd = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT_ON}/pair/discover", timeout=5).read())
+        proof_r = A.compute_pairing_proof(j_ps["code"], "127.0.0.1", PORT_ON, j_pd["pairNonce"])
+        st_pr, j_pr = _post_json("/pair", {"proof": proof_r, "nonce": j_pd["pairNonce"], "label": "RelayPaired"})
+        check("POST /pair with relay enabled mints inline deviceToken (id=11) without exposing deviceTokenId",
+              st_ps == 200 and st_pr == 200 and j_pr.get("deviceToken") == "d" * 43 and "deviceTokenId" not in j_pr, j_pr)
+        scoped_tok = j_pr["token"]; cid_r = j_pr["clientId"]
+        st_dt2, j_dt2 = lan_mint(token=scoped_tok, body=b'{"name": "RelayPairedUpgrade"}')
+        check("scoped POST /relay/device-token mints id=12", st_dt2 == 200 and j_dt2.get("deviceTokenId") == 12, (st_dt2, j_dt2))
+        stored_devs = json.load(open(os.path.join(tmp, "paired_devices.json"), encoding="utf-8"))["devices"]
+        check("paired_devices.json stores both relayDeviceTokenIds [11, 12]",
+              len(stored_devs) == 1 and stored_devs[0].get("relayDeviceTokenIds") == [11, 12], stored_devs)
+        st_rv, j_rv = _post_json("/pair/revoke", {"id": cid_r}, tok=TOK)
+        check("POST /pair/revoke revokes both relay device tokens (11 & 12) and returns relayRevoked=True",
+              st_rv == 200 and j_rv == {"ok": True, "id": cid_r, "relayRevoked": True, "viewLinkInvalidated": False}
+              and [p for p, _ in fr.deletes] == ["/agent/device-tokens/11", "/agent/device-tokens/12"]
+              and fr.revoked_ids == {11, 12},
+              (st_rv, j_rv, fr.deletes))
+        fr.next_mint_id = None
         lg = log_of(tmp)
-        check("state-change log lines, no secret", "relay: connected" in lg and "relay: disconnected" in lg and "s" * 64 not in lg)
+        check("state-change log lines, no secret",
+              "relay: connected" in lg and "relay: disconnected" in lg
+              and "s" * 64 not in lg and scoped_tok not in lg and j_ps["code"] not in lg)
     finally:
         victim.kill(); stop_agent(tmp, proc)
     # --- R-5b: in-process RelayClient against relay-side 401s -------------------

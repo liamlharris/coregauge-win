@@ -2,8 +2,15 @@
 //! ureq 3.x, synchronous — always called from the poller thread, never the UI thread.
 
 use serde::Deserialize;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::time::Duration;
+
+pub const PAIRING_PROOF_DOMAIN: &str = "coregauge-pair-v1";
+pub const PAIRING_PBKDF2_ITERATIONS: u32 = 100_000;
+pub const PAIRING_PBKDF2_DKLEN: usize = 32;
+pub const PAIR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,6 +140,7 @@ pub struct Discover {
     pub agent_id: String,
     pub pairing: bool,
     pub expires_in: u32,
+    pub pair_nonce: Option<String>,
 }
 
 /// POST /pair success response (scoped per-client token + optional relay info).
@@ -369,6 +377,19 @@ fn raw_lan_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// Dedicated HTTP client for PIN pairing (connect 5 s / global 15 s by default),
+/// kept separate from LAN discovery probes so slow PBKDF2 or inline relay mints
+/// never time out prematurely.
+fn raw_pair_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(timeout.min(PAIR_CONNECT_TIMEOUT)))
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
 /// Unauthenticated LAN discovery probe: `GET /pair/discover`, falling back to
 /// `GET /health` with `pairing = false` on 401/404 (pre-PIN agents).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -384,7 +405,8 @@ pub fn discover_with_timeout(host: &str, port: u16, timeout: Duration) -> Result
     if !is_lan_host(host) {
         return Err("discovery is only allowed on your local network".into());
     }
-    let formatted = format_http_host(host)?;
+    let (connect_host, _) = resolve_lan_ip(host, port)?;
+    let formatted = format_http_host(&connect_host)?;
     let base = format!("http://{formatted}:{port}");
     let agent = raw_lan_agent(timeout);
 
@@ -426,29 +448,98 @@ pub fn discover_with_timeout(host: &str, port: u16, timeout: Duration) -> Result
     }
 }
 
-/// Unauthenticated LAN `POST /pair`: exchange a 4-digit PIN for a scoped client token.
+/// Unauthenticated LAN `POST /pair`: resolve the target host to a concrete LAN IP,
+/// fetch `GET /pair/discover` for `pairNonce`, exchange a host-bound
+/// PBKDF2-HMAC-SHA256 proof for a scoped client token, and verify `agentId`,
+/// `GET /health`, and authenticated `GET /snapshot` before returning.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn pair(host: &str, port: u16, code: &str, label: &str) -> Result<Paired, String> {
+    pair_with_expected_agent(host, port, code, label, None)
+}
+
+/// Same as [`pair`], additionally enforcing that the discovered host, `POST /pair`
+/// response, and post-pair `/health` check all match `expected_agent_id` when given.
+pub fn pair_with_expected_agent(
+    host: &str,
+    port: u16,
+    code: &str,
+    label: &str,
+    expected_agent_id: Option<&str>,
+) -> Result<Paired, String> {
+    pair_with_options(host, port, code, label, expected_agent_id, PAIR_TIMEOUT)
+}
+
+fn pair_with_options(
+    host: &str,
+    port: u16,
+    code: &str,
+    label: &str,
+    expected_agent_id: Option<&str>,
+    timeout: Duration,
+) -> Result<Paired, String> {
     if port == 0 {
         return Err("port must be between 1 and 65535".into());
     }
     if !is_lan_host(host) {
         return Err("pairing is only allowed on your local network".into());
     }
-    let formatted = format_http_host(host)?;
     let normalized = normalize_pair_code(code)
         .ok_or_else(|| "enter a 4-digit pairing code".to_string())?;
+    let (connect_host, proof_ip) = resolve_lan_ip(host, port)?;
+    let formatted = format_http_host(&connect_host)?;
+    let base = format!("http://{formatted}:{port}");
+    let agent = raw_pair_agent(timeout);
 
-    let trimmed_label = label.trim();
-    let body = if trimmed_label.is_empty() {
-        serde_json::json!({ "code": normalized }).to_string()
+    // 1. Fetch active pairNonce + identity from /pair/discover on the resolved IP.
+    let mut dresp = agent
+        .get(&format!("{base}/pair/discover"))
+        .call()
+        .map_err(|e| friendly(&e))?;
+    let dstatus = dresp.status().as_u16();
+    let dtext = dresp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let disc = if dstatus == 200 {
+        parse_discover(&dtext)?
     } else {
-        serde_json::json!({ "code": normalized, "label": trimmed_label }).to_string()
+        return Err(format_pair_error(dstatus, &dtext));
     };
 
-    // 8 s global budget covers the agent's best-effort ~3 s inline relay mint.
-    let agent = raw_lan_agent(Duration::from_secs(8));
+    let exp_aid = expected_agent_id.map(str::trim).filter(|s| !s.is_empty());
+    let disc_aid = (!disc.agent_id.is_empty()).then_some(disc.agent_id.as_str());
+    if let (Some(exp), Some(got)) = (exp_aid, disc_aid) {
+        if got != exp {
+            return Err(
+                "this PC's identity did not match the selected host — scan again and verify the IP address"
+                    .into(),
+            );
+        }
+    }
+    if !disc.pairing {
+        return Err("pairing is not active on that PC — show a code there first".into());
+    }
+    let Some(nonce) = disc
+        .pair_nonce
+        .as_deref()
+        .filter(|n| is_valid_pair_nonce(n))
+    else {
+        return Err(
+            "update CoreGauge on that PC first (host-bound pairing proof required)".into(),
+        );
+    };
+
+    // 2. Derive host-bound PBKDF2-HMAC-SHA256 proof and submit POST /pair.
+    let proof = compute_pairing_proof(&normalized, &proof_ip, port, nonce);
+    let trimmed_label = label.trim();
+    let body = if trimmed_label.is_empty() {
+        serde_json::json!({ "proof": proof, "nonce": nonce }).to_string()
+    } else {
+        serde_json::json!({ "proof": proof, "nonce": nonce, "label": trimmed_label }).to_string()
+    };
+
     let mut resp = agent
-        .post(&format!("http://{formatted}:{port}/pair"))
+        .post(&format!("{base}/pair"))
         .header("Content-Type", "application/json")
         .send(body)
         .map_err(|e| friendly(&e))?;
@@ -457,11 +548,303 @@ pub fn pair(host: &str, port: u16, code: &str, label: &str) -> Result<Paired, St
         .body_mut()
         .read_to_string()
         .map_err(|e| e.to_string())?;
-    if status == 200 {
-        parse_paired(&text)
+    let paired = if status == 200 {
+        parse_paired(&text)?
     } else {
-        Err(format_pair_error(status, &text))
+        return Err(format_pair_error(status, &text));
+    };
+
+    // 3. Verify response agentId against selected scan row and /pair/discover.
+    let resp_aid = (!paired.agent_id.is_empty()).then_some(paired.agent_id.as_str());
+    if let Some(exp) = exp_aid {
+        if resp_aid != Some(exp) {
+            return Err(
+                "pairing response did not match the selected PC — credentials were not saved"
+                    .into(),
+            );
+        }
     }
+    if let Some(disc_id) = disc_aid {
+        if resp_aid != Some(disc_id) {
+            return Err(
+                "pairing response did not match the discovered PC — credentials were not saved"
+                    .into(),
+            );
+        }
+    }
+    let expected_id = exp_aid.or(resp_aid).or(disc_aid);
+
+    // 4. Verify GET /health on the resolved IP before persisting credentials.
+    let mut hresp = agent
+        .get(&format!("{base}/health"))
+        .call()
+        .map_err(|e| {
+            format!(
+                "could not verify the paired PC (/health): {} — credentials were not saved",
+                friendly(&e)
+            )
+        })?;
+    let hstatus = hresp.status().as_u16();
+    let htext = hresp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("could not verify the paired PC (/health): {e} — credentials were not saved"))?;
+    if hstatus != 200 {
+        return Err(
+            "could not verify the paired PC (/health) — credentials were not saved".into(),
+        );
+    }
+    let hv: serde_json::Value = serde_json::from_str(&htext).map_err(|_| {
+        "could not verify the paired PC (/health) — credentials were not saved".to_string()
+    })?;
+    if hv.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+        return Err(
+            "could not verify the paired PC (/health) — credentials were not saved".into(),
+        );
+    }
+    if let Some(exp) = expected_id {
+        let health_aid = hv
+            .get("agentId")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if health_aid != Some(exp) {
+            return Err(
+                "PC identity mismatch during verification — credentials were not saved".into(),
+            );
+        }
+    }
+
+    // 5. Verify authenticated GET /snapshot with the minted token.
+    let mut sresp = agent
+        .get(&format!("{base}/snapshot"))
+        .header("X-Pulse-Token", &paired.token)
+        .call()
+        .map_err(|e| {
+            format!(
+                "paired token failed verification (/snapshot): {} — credentials were not saved",
+                friendly(&e)
+            )
+        })?;
+    let sstatus = sresp.status().as_u16();
+    let stext = sresp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| {
+            format!("paired token failed verification (/snapshot): {e} — credentials were not saved")
+        })?;
+    if sstatus != 200 {
+        return Err(
+            "paired token failed verification (/snapshot) — credentials were not saved".into(),
+        );
+    }
+    let snap: Snapshot = serde_json::from_str(&stext).map_err(|_| {
+        "paired token returned an invalid snapshot — credentials were not saved".to_string()
+    })?;
+    if snap.pc_name.is_none() {
+        return Err(
+            "paired token returned an invalid snapshot — credentials were not saved".into(),
+        );
+    }
+
+    Ok(paired)
+}
+
+/// Normalize an IP literal for host-bound pairing proof derivation and endpoint
+/// deduplication: strips surrounding `[` `]`, strips `%zone` suffixes, unwraps
+/// `::ffff:` IPv4-mapped IPv6 addresses, and lowercases canonical IPv6.
+pub fn normalize_pair_ip(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        s = inner.trim();
+    }
+    if let Some((addr, _zone)) = s.split_once('%') {
+        s = addr;
+    }
+    if let Ok(v4) = s.parse::<Ipv4Addr>() {
+        return v4.to_string();
+    }
+    if let Ok(v6) = s.parse::<Ipv6Addr>() {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return v4.to_string();
+        }
+        return v6.to_string().to_ascii_lowercase();
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("::ffff:") {
+        if let Ok(v4) = rest.parse::<Ipv4Addr>() {
+            return v4.to_string();
+        }
+        return rest.to_string();
+    }
+    lower
+}
+
+/// True iff `raw` is a 32-character lowercase hexadecimal `pairNonce`.
+pub fn is_valid_pair_nonce(raw: &str) -> bool {
+    raw.len() == 32
+        && raw
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Derive the host-bound PBKDF2-HMAC-SHA256 pairing proof (64 lowercase hex).
+pub fn compute_pairing_proof(pin: &str, local_ip: &str, port: u16, nonce: &str) -> String {
+    let norm_ip = normalize_pair_ip(local_ip);
+    let salt = format!("{PAIRING_PROOF_DOMAIN}|{norm_ip}|{port}|{nonce}");
+    let dk = pbkdf2_hmac_sha256(
+        pin.as_bytes(),
+        salt.as_bytes(),
+        PAIRING_PBKDF2_ITERATIONS,
+        PAIRING_PBKDF2_DKLEN,
+    );
+    to_lower_hex(&dk)
+}
+
+fn hmac_sha256_states(key: &[u8]) -> (Sha256, Sha256) {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    (inner, outer)
+}
+
+fn hmac_sha256_with_states(inner_base: &Sha256, outer_base: &Sha256, parts: &[&[u8]]) -> [u8; 32] {
+    let mut inner = inner_base.clone();
+    for part in parts {
+        inner.update(part);
+    }
+    let inner_hash = inner.finalize();
+    let mut outer = outer_base.clone();
+    outer.update(inner_hash);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// Pure-Rust PBKDF2-HMAC-SHA256 implemented over the existing `sha2` crate.
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dklen: usize) -> Vec<u8> {
+    if dklen == 0 || iterations == 0 {
+        return Vec::new();
+    }
+    let (inner_base, outer_base) = hmac_sha256_states(password);
+    let blocks = dklen.div_ceil(32);
+    let mut out = Vec::with_capacity(dklen);
+    for block_idx in 1..=blocks {
+        let be = (block_idx as u32).to_be_bytes();
+        let mut u = hmac_sha256_with_states(&inner_base, &outer_base, &[salt, &be]);
+        let mut t = u;
+        for _ in 1..iterations {
+            u = hmac_sha256_with_states(&inner_base, &outer_base, &[&u]);
+            for j in 0..32 {
+                t[j] ^= u[j];
+            }
+        }
+        let take = (dklen - out.len()).min(32);
+        out.extend_from_slice(&t[..take]);
+    }
+    out
+}
+
+fn to_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Resolve a LAN host or IP literal once to `(connect_host, normalized_proof_ip)`.
+///
+/// Hostnames (`.local`, `localhost`) are resolved via `ToSocketAddrs` and filtered
+/// strictly to LAN addresses (preferring IPv4 over IPv6) so `/pair/discover`,
+/// `POST /pair`, `/health`, and `/snapshot` all target the exact LAN IP literal
+/// bound into the PBKDF2 pairing proof.
+pub fn resolve_lan_ip(host: &str, port: u16) -> Result<(String, String), String> {
+    if port == 0 {
+        return Err("port must be between 1 and 65535".into());
+    }
+    if !is_lan_host(host) {
+        return Err("pairing is only allowed on your local network".into());
+    }
+    let s = host.trim();
+    let inner = s
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(s)
+        .trim();
+
+    if let Ok(v4) = inner.parse::<Ipv4Addr>() {
+        let ip = v4.to_string();
+        return Ok((ip.clone(), ip));
+    }
+    if let Some(v6) = parse_ipv6_with_zone(inner) {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            let ip = v4.to_string();
+            return Ok((ip.clone(), ip));
+        }
+        let proof_ip = v6.to_string().to_ascii_lowercase();
+        let connect_host = if inner.contains('%') {
+            inner.to_string()
+        } else {
+            proof_ip.clone()
+        };
+        return Ok((connect_host, proof_ip));
+    }
+
+    let lookup = inner.strip_suffix('.').unwrap_or(inner);
+    let addrs = (lookup, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("can't resolve {host} — {e}"))?;
+    let chosen = select_resolved_lan_ip(addrs.map(|sa| sa.ip()))
+        .ok_or_else(|| "pairing is only allowed on your local network".to_string())?;
+    Ok((chosen.clone(), chosen))
+}
+
+fn select_resolved_lan_ip<I>(ips: I) -> Option<String>
+where
+    I: IntoIterator<Item = IpAddr>,
+{
+    let mut v4_candidate: Option<String> = None;
+    let mut v6_candidate: Option<String> = None;
+    for ip in ips {
+        match ip {
+            IpAddr::V4(v4) if is_lan_ipv4(v4) => {
+                if v4_candidate.is_none() {
+                    v4_candidate = Some(v4.to_string());
+                }
+            }
+            IpAddr::V6(v6) if is_lan_ipv6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if v4_candidate.is_none() {
+                        v4_candidate = Some(v4.to_string());
+                    }
+                } else if v6_candidate.is_none() {
+                    v6_candidate = Some(v6.to_string().to_ascii_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+    v4_candidate.or(v6_candidate)
 }
 
 /// Strip whitespace and `-`, then require exact `^[0-9]{4}$` (ASCII digits only).
@@ -651,11 +1034,20 @@ pub fn parse_discover(json: &str) -> Result<Discover, String> {
     } else {
         0
     };
+    let pair_nonce = if pairing {
+        v.get("pairNonce")
+            .and_then(|s| s.as_str())
+            .filter(|n| is_valid_pair_nonce(n))
+            .map(str::to_string)
+    } else {
+        None
+    };
     Ok(Discover {
         pc_name,
         agent_id,
         pairing,
         expires_in,
+        pair_nonce,
     })
 }
 
@@ -684,6 +1076,7 @@ pub fn parse_health_as_discover(json: &str) -> Result<Discover, String> {
         agent_id,
         pairing: false,
         expires_in: 0,
+        pair_nonce: None,
     })
 }
 
@@ -815,9 +1208,14 @@ pub fn format_pair_error(status: u16, body: &str) -> String {
             }
         }
         403 => match server_err {
-            Some(msg) if msg.contains("LAN-only") => "pairing is LAN-only".into(),
-            Some(msg) if msg.contains("not active") => {
+            Some(msg) if msg.to_ascii_lowercase().contains("lan-only") => {
+                "pairing is LAN-only".into()
+            }
+            Some(msg) if msg.to_ascii_lowercase().contains("not active") => {
                 "pairing is not active on that PC — show a code there first".into()
+            }
+            Some(msg) if msg.to_ascii_lowercase().contains("session changed") => {
+                "pairing code changed on that PC — try again with the current code".into()
             }
             Some(msg) => msg.to_string(),
             None => friendly(&ureq::Error::StatusCode(403)),
@@ -1021,9 +1419,10 @@ mod tests {
 
     #[test]
     fn parse_discover_and_health_fallback() {
-        let d = parse_discover(
-            r#"{"ok":true,"version":1,"pcName":"Desktop","agentId":"aid-1","pairing":true,"expiresIn":114}"#,
-        )
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let d = parse_discover(&format!(
+            r#"{{"ok":true,"version":1,"pcName":"Desktop","agentId":"aid-1","pairing":true,"expiresIn":114,"pairNonce":"{nonce}"}}"#
+        ))
         .unwrap();
         assert_eq!(
             d,
@@ -1032,15 +1431,24 @@ mod tests {
                 agent_id: "aid-1".into(),
                 pairing: true,
                 expires_in: 114,
+                pair_nonce: Some(nonce.into()),
             }
         );
 
-        let idle = parse_discover(
-            r#"{"ok":true,"version":1,"pcName":"Desktop","agentId":"aid-1","pairing":false,"expiresIn":99}"#,
+        // Uppercase or malformed pairNonce is ignored as None; inactive pairing clears pairNonce.
+        let bad_nonce = parse_discover(
+            r#"{"ok":true,"version":1,"pcName":"Desktop","agentId":"aid-1","pairing":true,"expiresIn":50,"pairNonce":"0123456789ABCDEF0123456789ABCDEF"}"#,
         )
+        .unwrap();
+        assert_eq!(bad_nonce.pair_nonce, None);
+
+        let idle = parse_discover(&format!(
+            r#"{{"ok":true,"version":1,"pcName":"Desktop","agentId":"aid-1","pairing":false,"expiresIn":99,"pairNonce":"{nonce}"}}"#
+        ))
         .unwrap();
         assert!(!idle.pairing);
         assert_eq!(idle.expires_in, 0);
+        assert_eq!(idle.pair_nonce, None);
 
         assert!(parse_discover(r#"{"ok":false,"error":"pairing is LAN-only"}"#).is_err());
         assert!(parse_discover(r#"{"ok":true,"version":1}"#).is_err());
@@ -1056,11 +1464,114 @@ mod tests {
                 agent_id: "old-1".into(),
                 pairing: false,
                 expires_in: 0,
+                pair_nonce: None,
             }
         );
         let very_old = parse_health_as_discover(r#"{"ok":true,"version":1,"pcName":"VeryOld"}"#).unwrap();
         assert_eq!(very_old.agent_id, "");
         assert!(!very_old.pairing);
+        assert_eq!(very_old.pair_nonce, None);
+    }
+
+    #[test]
+    fn pbkdf2_and_canonical_pairing_proof_vector() {
+        // RFC 6070-equivalent HMAC-SHA256 vectors (including >64-byte key).
+        assert_eq!(
+            to_lower_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 1, 32)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            to_lower_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2, 32)),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+        assert_eq!(
+            to_lower_hex(&pbkdf2_hmac_sha256(b"password", b"salt", 4096, 32)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+        assert_eq!(
+            to_lower_hex(&pbkdf2_hmac_sha256(
+                b"passwordPASSWORDpassword",
+                b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+                4096,
+                40
+            )),
+            "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"
+        );
+        // Key longer than 64-byte SHA-256 block exercises the hashed-key path.
+        let long_key = [b'k'; 80];
+        assert_eq!(
+            to_lower_hex(&pbkdf2_hmac_sha256(&long_key, b"salt", 1, 32)),
+            "fa6426c4219a487efd20d6f9725f5654ea2a40f26db821f44171297ddd990c0b"
+        );
+
+        // Canonical cross-platform CoreGauge proof vector.
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let expected = "5370e76677509f3df70396271b01189999a9fee18c0e10dd6ea07748a04115b0";
+        assert_eq!(
+            compute_pairing_proof("0482", "192.168.1.50", 8770, nonce),
+            expected
+        );
+        // IPv4-mapped IPv6 and bracketed forms normalize identically.
+        assert_eq!(
+            compute_pairing_proof("0482", "::ffff:192.168.1.50", 8770, nonce),
+            expected
+        );
+        assert_eq!(
+            compute_pairing_proof("0482", "[::FFFF:192.168.1.50]", 8770, nonce),
+            expected
+        );
+        // Different host IP or port produces a distinct proof (anti-forwarding).
+        assert_ne!(
+            compute_pairing_proof("0482", "192.168.1.51", 8770, nonce),
+            expected
+        );
+        assert_ne!(
+            compute_pairing_proof("0482", "192.168.1.50", 8771, nonce),
+            expected
+        );
+    }
+
+    #[test]
+    fn normalize_pair_ip_and_resolve_lan_ip() {
+        assert_eq!(normalize_pair_ip(" 192.168.1.50 "), "192.168.1.50");
+        assert_eq!(normalize_pair_ip("::ffff:192.168.1.50"), "192.168.1.50");
+        assert_eq!(normalize_pair_ip("[::FFFF:192.168.1.50]"), "192.168.1.50");
+        assert_eq!(normalize_pair_ip("[FE80:0000::1%eth0]"), "fe80::1");
+        assert_eq!(normalize_pair_ip("FD12::000A%12"), "fd12::a");
+
+        assert_eq!(
+            resolve_lan_ip("192.168.1.50", 8770).unwrap(),
+            ("192.168.1.50".into(), "192.168.1.50".into())
+        );
+        assert_eq!(
+            resolve_lan_ip("[::ffff:192.168.1.50]", 8770).unwrap(),
+            ("192.168.1.50".into(), "192.168.1.50".into())
+        );
+        assert_eq!(
+            resolve_lan_ip("[FE80::1%en0]", 8770).unwrap(),
+            ("FE80::1%en0".into(), "fe80::1".into())
+        );
+        let (lh_conn, lh_proof) = resolve_lan_ip("localhost", 8770).unwrap();
+        assert!(lh_conn == "127.0.0.1" || lh_conn == "::1", "{lh_conn}");
+        assert_eq!(lh_conn, lh_proof);
+        assert!(resolve_lan_ip("8.8.8.8", 8770).is_err());
+        assert!(resolve_lan_ip("127.0.0.1", 0).is_err());
+
+        // Selection logic prefers LAN IPv4 over IPv6 and rejects public IPs.
+        let picked = select_resolved_lan_ip([
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+        ]);
+        assert_eq!(picked.as_deref(), Some("192.168.1.20"));
+        assert_eq!(
+            select_resolved_lan_ip([IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]),
+            None
+        );
+        assert_eq!(
+            select_resolved_lan_ip([IpAddr::V6("fd00::1".parse().unwrap())]).as_deref(),
+            Some("fd00::1")
+        );
     }
 
     #[test]
@@ -1141,6 +1652,10 @@ mod tests {
             "pairing is LAN-only"
         );
         assert!(format_pair_error(403, r#"{"ok":false,"error":"pairing not active"}"#).contains("not active"));
+        assert!(
+            format_pair_error(403, r#"{"ok":false,"error":"pairing session changed"}"#)
+                .contains("changed")
+        );
         assert_eq!(
             format_pair_error(429, r#"{"ok":false,"error":"too many attempts","retryAfter":45}"#),
             "too many wrong attempts — wait 45s"
@@ -1152,7 +1667,7 @@ mod tests {
     /// (ureq sends headers and body in separate writes).
     fn spawn_stub<F>(count: usize, handler: F) -> (u16, thread::JoinHandle<()>)
     where
-        F: Fn(String, String) -> (u16, String) + Send + 'static,
+        F: Fn(String, String, String) -> (u16, String) + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1193,7 +1708,7 @@ mod tests {
                     &raw[header_end..(header_end + content_len).min(raw.len())],
                 )
                 .to_string();
-                let (status, resp_body) = handler(first_line, body);
+                let (status, resp_body) = handler(first_line, head, body);
                 let reply = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
@@ -1206,12 +1721,15 @@ mod tests {
 
     #[test]
     fn discover_and_health_fallback_over_http() {
+        let nonce = "0123456789abcdef0123456789abcdef";
         // Direct /pair/discover 200
-        let (port, h) = spawn_stub(1, |line, _| {
+        let (port, h) = spawn_stub(1, move |line, _, _| {
             assert!(line.starts_with("GET /pair/discover "), "{line}");
             (
                 200,
-                r#"{"ok":true,"version":1,"pcName":"Rig","agentId":"id-1","pairing":true,"expiresIn":90}"#.into(),
+                format!(
+                    r#"{{"ok":true,"version":1,"pcName":"Rig","agentId":"id-1","pairing":true,"expiresIn":90,"pairNonce":"{nonce}"}}"#
+                ),
             )
         });
         let d = discover("127.0.0.1", port).unwrap();
@@ -1219,9 +1737,10 @@ mod tests {
         assert_eq!(d.pc_name, "Rig");
         assert!(d.pairing);
         assert_eq!(d.expires_in, 90);
+        assert_eq!(d.pair_nonce.as_deref(), Some(nonce));
 
         // Legacy 401 on /pair/discover falls back to /health
-        let (port, h) = spawn_stub(2, |line, _| {
+        let (port, h) = spawn_stub(2, |line, _, _| {
             if line.starts_with("GET /pair/discover ") {
                 (401, r#"{"error":"unauthorized"}"#.into())
             } else {
@@ -1234,9 +1753,10 @@ mod tests {
         assert_eq!(d.pc_name, "Legacy");
         assert!(!d.pairing);
         assert_eq!(d.expires_in, 0);
+        assert_eq!(d.pair_nonce, None);
 
         // Legacy 404 on /pair/discover also falls back to /health
-        let (port, h) = spawn_stub(2, |line, _| {
+        let (port, h) = spawn_stub(2, |line, _, _| {
             if line.starts_with("GET /pair/discover ") {
                 (404, r#"{"error":"not found"}"#.into())
             } else {
@@ -1260,27 +1780,101 @@ mod tests {
         assert!(pair("example.com", 8770, "1234", "PC").is_err());
         assert!(pair("127.0.0.1", 8770, "12ab", "PC").is_err());
 
-        // Successful pair + error mapping
+        // Successful host-bound PBKDF2 pair + /health + /snapshot verification, plus wrong PIN error mapping
+        let nonce = "0123456789abcdef0123456789abcdef";
         let tok = "f".repeat(64);
         let tok_clone = tok.clone();
-        let (port, h) = spawn_stub(2, move |line, body| {
-            assert!(line.starts_with("POST /pair "), "{line}");
-            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-            if v["code"] == "0482" {
-                (
-                    200,
-                    format!(
-                        r#"{{"ok":true,"version":1,"token":"{tok_clone}","clientId":"cid-9","pcName":"HostPC","agentId":"aid-9"}}"#
-                    ),
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_proof = compute_pairing_proof("0482", "127.0.0.1", port, nonce);
+        let h = thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(
+                    &raw[header_end..(header_end + content_len).min(raw.len())],
                 )
-            } else {
-                (
-                    401,
-                    r#"{"ok":false,"error":"invalid pairing code","remainingAttempts":4}"#.into(),
-                )
+                .to_string();
+                let (status, resp_body) = if first_line.starts_with("GET /pair/discover ") {
+                    (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"version":1,"pcName":"HostPC","agentId":"aid-9","pairing":true,"expiresIn":120,"pairNonce":"{nonce}"}}"#
+                        ),
+                    )
+                } else if first_line.starts_with("POST /pair ") {
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    assert!(v.get("code").is_none(), "client must not send plaintext code");
+                    assert_eq!(v["nonce"], nonce);
+                    if v["proof"] == expected_proof {
+                        (
+                            200,
+                            format!(
+                                r#"{{"ok":true,"version":1,"token":"{tok_clone}","clientId":"cid-9","pcName":"HostPC","agentId":"aid-9"}}"#
+                            ),
+                        )
+                    } else {
+                        (
+                            401,
+                            r#"{"ok":false,"error":"invalid pairing code","remainingAttempts":4}"#.into(),
+                        )
+                    }
+                } else if first_line.starts_with("GET /health ") {
+                    (
+                        200,
+                        r#"{"ok":true,"version":1,"pcName":"HostPC","agentId":"aid-9"}"#.into(),
+                    )
+                } else if first_line.starts_with("GET /snapshot ") {
+                    assert!(
+                        head.lines().any(|l| {
+                            l.split_once(':').is_some_and(|(k, v)| {
+                                k.eq_ignore_ascii_case("x-pulse-token") && v.trim() == tok_clone
+                            })
+                        }),
+                        "snapshot verification must present minted token"
+                    );
+                    (200, r#"{"pcName":"HostPC"}"#.into())
+                } else {
+                    panic!("unexpected request: {first_line}");
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
-        let p = pair("127.0.0.1", port, " 04-82 ", "My Laptop").unwrap();
+        let p = pair_with_expected_agent("127.0.0.1", port, " 04-82 ", "My Laptop", Some("aid-9"))
+            .unwrap();
         assert_eq!(p.token, tok);
         assert_eq!(p.client_id, "cid-9");
         let err = pair("127.0.0.1", port, "9999", "My Laptop").unwrap_err();
@@ -1288,7 +1882,7 @@ mod tests {
         h.join().unwrap();
 
         // Host-side pair_start, devices, revoke
-        let (port, h) = spawn_stub(3, |line, body| {
+        let (port, h) = spawn_stub(3, |line, _, body| {
             if line.starts_with("POST /pair/start ") {
                 (200, r#"{"ok":true,"code":"1357","expiresIn":120}"#.into())
             } else if line.starts_with("GET /pair/devices ") {
@@ -1317,5 +1911,141 @@ mod tests {
         assert!(remote.pair_start().is_err());
         assert!(remote.devices().is_err());
         assert!(remote.revoke("dev-1").is_err());
+    }
+
+    #[test]
+    fn pair_rejects_mismatched_agent_id_and_failed_post_pair_checks() {
+        let nonce = "abcdef0123456789abcdef0123456789";
+        let tok = "a".repeat(64);
+
+        // 1. Discover agentId mismatch against expected_agent_id stops before POST /pair.
+        let (port, h) = spawn_stub(1, move |line, _, _| {
+            assert!(line.starts_with("GET /pair/discover "), "{line}");
+            (
+                200,
+                format!(
+                    r#"{{"ok":true,"pcName":"WrongPC","agentId":"aid-other","pairing":true,"expiresIn":90,"pairNonce":"{nonce}"}}"#
+                ),
+            )
+        });
+        let err = pair_with_expected_agent("127.0.0.1", port, "0482", "PC", Some("aid-want"))
+            .unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("identity did not match"), "{err}");
+
+        // 2. POST /pair response agentId mismatch fails before /health.
+        let tok1 = tok.clone();
+        let (port, h) = spawn_stub(2, move |line, _, _| {
+            if line.starts_with("GET /pair/discover ") {
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"pcName":"HostPC","agentId":"aid-1","pairing":true,"expiresIn":90,"pairNonce":"{nonce}"}}"#
+                    ),
+                )
+            } else {
+                assert!(line.starts_with("POST /pair "), "{line}");
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"token":"{tok1}","clientId":"cid-1","pcName":"HostPC","agentId":"aid-spoof"}}"#
+                    ),
+                )
+            }
+        });
+        let err = pair_with_expected_agent("127.0.0.1", port, "0482", "PC", Some("aid-1"))
+            .unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("credentials were not saved"), "{err}");
+
+        // 3. /health agentId mismatch fails before /snapshot.
+        let tok2 = tok.clone();
+        let (port, h) = spawn_stub(3, move |line, _, _| {
+            if line.starts_with("GET /pair/discover ") {
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"pcName":"HostPC","agentId":"aid-1","pairing":true,"expiresIn":90,"pairNonce":"{nonce}"}}"#
+                    ),
+                )
+            } else if line.starts_with("POST /pair ") {
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"token":"{tok2}","clientId":"cid-1","pcName":"HostPC","agentId":"aid-1"}}"#
+                    ),
+                )
+            } else {
+                assert!(line.starts_with("GET /health "), "{line}");
+                (200, r#"{"ok":true,"pcName":"HostPC","agentId":"aid-wrong"}"#.into())
+            }
+        });
+        let err = pair_with_expected_agent("127.0.0.1", port, "0482", "PC", Some("aid-1"))
+            .unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("identity mismatch"), "{err}");
+
+        // 4. /snapshot 401 fails verification.
+        let tok3 = tok.clone();
+        let (port, h) = spawn_stub(4, move |line, _, _| {
+            if line.starts_with("GET /pair/discover ") {
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"pcName":"HostPC","agentId":"aid-1","pairing":true,"expiresIn":90,"pairNonce":"{nonce}"}}"#
+                    ),
+                )
+            } else if line.starts_with("POST /pair ") {
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"token":"{tok3}","clientId":"cid-1","pcName":"HostPC","agentId":"aid-1"}}"#
+                    ),
+                )
+            } else if line.starts_with("GET /health ") {
+                (200, r#"{"ok":true,"pcName":"HostPC","agentId":"aid-1"}"#.into())
+            } else {
+                assert!(line.starts_with("GET /snapshot "), "{line}");
+                (401, r#"{"error":"unauthorized"}"#.into())
+            }
+        });
+        let err = pair_with_expected_agent("127.0.0.1", port, "0482", "PC", Some("aid-1"))
+            .unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("/snapshot"), "{err}");
+
+        // 5. Missing pairNonce (legacy agent) rejects without posting plaintext code.
+        let (port, h) = spawn_stub(1, |line, _, _| {
+            assert!(line.starts_with("GET /pair/discover "), "{line}");
+            (
+                200,
+                r#"{"ok":true,"pcName":"OldPC","agentId":"aid-old","pairing":true,"expiresIn":90}"#.into(),
+            )
+        });
+        let err = pair("127.0.0.1", port, "0482", "PC").unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("update CoreGauge"), "{err}");
+
+        // 6. Stale nonce 403 maps cleanly to a retry-with-current-code message.
+        let (port, h) = spawn_stub(2, move |line, _, _| {
+            if line.starts_with("GET /pair/discover ") {
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"pcName":"HostPC","agentId":"aid-1","pairing":true,"expiresIn":90,"pairNonce":"{nonce}"}}"#
+                    ),
+                )
+            } else {
+                assert!(line.starts_with("POST /pair "), "{line}");
+                (403, r#"{"ok":false,"error":"pairing session changed"}"#.into())
+            }
+        });
+        let err = pair("127.0.0.1", port, "0482", "PC").unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("changed"), "{err}");
+
+        // 7. Dedicated pair timeout constants match the 5 s connect / 15 s global budget.
+        assert_eq!(PAIR_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(PAIR_TIMEOUT, Duration::from_secs(15));
     }
 }
