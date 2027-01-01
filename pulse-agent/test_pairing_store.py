@@ -115,14 +115,70 @@ try:
     assert reloaded.match(tok1)["id"] == "dev-1"
     assert reloaded.match(tok2)["id"] == rec2["id"]
 
-    # 7. remove() and revoke() persist immediately and reject unknown ids
-    assert reloaded.remove("does-not-exist") is False
-    assert reloaded.remove("dev-1") is True
-    assert reloaded.match(tok1) is None
-    assert reloaded.revoke(rec2["id"]) is True
-    assert reloaded.revoke(rec2["id"]) is False
-    assert reloaded.match(tok2) is None
+    # 7. remove(), revoke(), pop(), match_id(), and optional relayDeviceTokenIds
+    assert reloaded.match_id(tok1) == "dev-1"
+    assert reloaded.match_id("c" * 64) is None
+
+    # add_relay_device_token_id validates positive ints, deduplicates, persists, and exposes defensive copies
+    assert reloaded.add_relay_device_token_id("dev-1", True) is False
+    assert reloaded.add_relay_device_token_id("dev-1", 0) is False
+    assert reloaded.add_relay_device_token_id("dev-1", -5) is False
+    assert reloaded.add_relay_device_token_id("dev-1", "7") is False
+    assert reloaded.add_relay_device_token_id("does-not-exist", 7) is False
+    assert reloaded.add_relay_device_token_id("dev-1", 7) is True
+    assert reloaded.add_relay_device_token_id("dev-1", 7) is True  # dedup
+    assert reloaded.add_relay_device_token_id("dev-1", 12) is True
+    # Entry without relay ids omits relayDeviceTokenIds from list()
+    reloaded2 = A.PairedDevices(path=path, clock=lambda: mono[0], wall=lambda: wall[0])
+    by_id = {d["id"]: d for d in reloaded2.list()}
+    assert by_id["dev-1"].get("relayDeviceTokenIds") == [7, 12], by_id
+    assert "relayDeviceTokenIds" not in by_id[rec2["id"]], by_id
+    by_id["dev-1"]["relayDeviceTokenIds"].append(999)
+    assert [d for d in reloaded2.list() if d["id"] == "dev-1"][0]["relayDeviceTokenIds"] == [7, 12]
+
+    # add(..., relay_device_token_ids=...) persists deduplicated positive ints
+    tok3 = "1" * 64
+    rec3 = reloaded2.add(tok3, label="WithRelay", ip="192.168.1.47",
+                         device_id="dev-3", relay_device_token_ids=[21, 21, 22])
+    assert rec3["relayDeviceTokenIds"] == [21, 22]
+
+    # pop() removes device, persists, returns metadata with relayDeviceTokenIds (no tokenSha256)
+    popped = reloaded2.pop("dev-1")
+    assert popped is not None and popped["id"] == "dev-1"
+    assert popped["relayDeviceTokenIds"] == [7, 12]
+    assert "tokenSha256" not in popped
+    assert reloaded2.pop("dev-1") is None
+    assert reloaded2.match("dev-1") is None and reloaded2.match_id(tok1) is None
+
+    assert reloaded2.remove("does-not-exist") is False
+    assert reloaded2.remove("dev-3") is True
+    assert reloaded2.revoke(rec2["id"]) is True
+    assert reloaded2.revoke(rec2["id"]) is False
+    assert reloaded2.match(tok2) is None
     assert json.loads(open(path, "r", encoding="utf-8").read())["devices"] == []
+
+    # Backwards-compatible loader handles legacy entries without relayDeviceTokenIds and empty []
+    compat_path = os.path.join(tmpdir, "compat_devices.json")
+    with open(compat_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "version": 1,
+            "devices": [
+                {
+                    "id": "legacy-1", "label": "Legacy", "tokenSha256": "a" * 64,
+                    "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+                    "ip": "192.168.1.10",
+                },
+                {
+                    "id": "empty-2", "label": "Empty", "tokenSha256": "b" * 64,
+                    "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+                    "ip": "192.168.1.11", "relayDeviceTokenIds": [],
+                },
+            ],
+        }, f)
+    compat_store = A.PairedDevices(path=compat_path, clock=lambda: mono[0], wall=lambda: wall[0])
+    assert len(compat_store.list()) == 2
+    assert all("relayDeviceTokenIds" not in d for d in compat_store.list())
+    assert compat_store.pop("legacy-1")["relayDeviceTokenIds"] == []
 
     # 8. Unreadable / corrupt file is left completely untouched (even across add/remove)
     for name, content in [
@@ -130,6 +186,21 @@ try:
         ("wrong_ver.json", json.dumps({"version": 99, "devices": []})),
         ("bad_list.json", json.dumps({"version": 1, "devices": "nope"})),
         ("bad_hash.json", json.dumps({"version": 1, "devices": [{"id": "x", "tokenSha256": "short"}]})),
+        ("bad_relay_ids_type.json", json.dumps({"version": 1, "devices": [{
+            "id": "x", "label": "X", "tokenSha256": "a" * 64,
+            "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+            "ip": "127.0.0.1", "relayDeviceTokenIds": "not-a-list",
+        }]})),
+        ("bad_relay_ids_elem.json", json.dumps({"version": 1, "devices": [{
+            "id": "x", "label": "X", "tokenSha256": "a" * 64,
+            "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+            "ip": "127.0.0.1", "relayDeviceTokenIds": [True],
+        }]})),
+        ("bad_relay_ids_zero.json", json.dumps({"version": 1, "devices": [{
+            "id": "x", "label": "X", "tokenSha256": "a" * 64,
+            "createdAt": "2025-01-01T00:00:00Z", "lastUsedAt": "2025-01-01T00:00:00Z",
+            "ip": "127.0.0.1", "relayDeviceTokenIds": [0],
+        }]})),
     ]:
         bad = os.path.join(tmpdir, name)
         with open(bad, "w", encoding="utf-8") as f:
@@ -239,7 +310,8 @@ try:
             st, _ = _get_snapshot(bad_hdrs)
             assert st == 401, (bad_hdrs, st)
 
-        # Direct Handler._authorized check with non-ASCII / surrogate header
+        # Direct Handler._authorized check: non-ASCII / surrogate header -> False,
+        # master token sets _auth_device_id=None, paired token sets _auth_device_id=dev_id
         fake_h = SimpleNamespace(
             headers={"X-Pulse-Token": "café-\ud800"},
             server=srv,
@@ -247,6 +319,25 @@ try:
             _client_ip=lambda: "127.0.0.1",
         )
         assert A.Handler._authorized(fake_h) is False
+        assert fake_h._auth_device_id is None
+
+        fake_master = SimpleNamespace(
+            headers={"X-Pulse-Token": master_tok},
+            server=srv,
+            _hdr_all=lambda _name: [],
+            _client_ip=lambda: "127.0.0.1",
+        )
+        assert A.Handler._authorized(fake_master) is True
+        assert fake_master._auth_device_id is None
+
+        fake_paired = SimpleNamespace(
+            headers={"X-Pulse-Token": paired_tok},
+            server=srv,
+            _hdr_all=lambda _name: [],
+            _client_ip=lambda: "127.0.0.1",
+        )
+        assert A.Handler._authorized(fake_paired) is True
+        assert fake_paired._auth_device_id == paired_rec["id"]
 
         # Revoked paired-device token immediately returns 401; master still 200
         assert auth_store.revoke(paired_rec["id"]) is True

@@ -11,8 +11,9 @@ pub struct PairInfo {
     pub name: String,
 }
 
-/// Deterministic 4-digit verification code shared with Linux/iOS/macOS:
+/// Deterministic 4-digit verification code shared with legacy clients:
 /// SHA-256(UTF8("{host}:{port}:{token}")) -> first 4 bytes BE u32 % 10000.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn pair_code(host: &str, port: u16, token: &str) -> String {
     let input = format!("{host}:{port}:{token}");
     let digest = Sha256::digest(input.as_bytes());
@@ -71,15 +72,21 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-pub fn pair_uri(host: &str, port: u16, token: &str, name: &str) -> String {
-    let code = pair_code(host, port, token);
+/// Build a `coregauge://pair?v=1&...` pairing link.
+/// Carries `code=<4_ascii_digits>` ONLY when `code` is an active 4-digit PIN
+/// from `/pair/start`; omits `code=` when `None` or inactive.
+pub fn pair_uri(host: &str, port: u16, token: &str, name: &str, code: Option<&str>) -> String {
     let mut uri = format!(
-        "coregauge://pair?v=1&host={}&port={}&code={}&token={}",
+        "coregauge://pair?v=1&host={}&port={}",
         url_encode(host),
         port,
-        code,
-        url_encode(token)
     );
+    if let Some(norm) = code.and_then(crate::api::normalize_pair_code) {
+        uri.push_str("&code=");
+        uri.push_str(&norm);
+    }
+    uri.push_str("&token=");
+    uri.push_str(&url_encode(token));
     if !name.is_empty() {
         uri.push_str("&name=");
         uri.push_str(&url_encode(name));
@@ -87,6 +94,9 @@ pub fn pair_uri(host: &str, port: u16, token: &str, name: &str) -> String {
     uri
 }
 
+/// Parse a `coregauge://pair?...` link.
+/// Accepts optional 4-digit ASCII codes under `code|pin|verify|match|sas|otp`
+/// (stripping whitespace/hyphens). When omitted, `PairInfo.code` is empty.
 pub fn parse_pair_uri(raw: &str) -> Result<PairInfo, &'static str> {
     let trimmed = raw.trim();
     let query = trimmed
@@ -95,22 +105,49 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairInfo, &'static str> {
     let mut host = String::new();
     let mut port: Option<u16> = None;
     let mut token = String::new();
-    let mut code_in = String::new();
     let mut name = String::new();
-    let (mut relay, mut device_token) = (false, false);
+    // Priority order: code > pin > verify > match > sas > otp
+    let mut code_slots: [Option<String>; 6] = Default::default();
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
         };
         let dv = url_decode(v);
         match k {
-            "host" => host = dv,
-            "port" => port = dv.parse::<u16>().ok().filter(|&p| p > 0),
+            "host" => host = dv.trim().to_string(),
+            "port" => port = dv.trim().parse::<u16>().ok().filter(|&p| p > 0),
             "token" => token = dv,
-            "code" => code_in = dv,
             "name" => name = dv,
-            "relay" => relay = !dv.is_empty(),
-            "deviceToken" => device_token = !dv.is_empty(),
+            "code" => {
+                if !dv.trim().is_empty() {
+                    code_slots[0] = Some(dv);
+                }
+            }
+            "pin" => {
+                if !dv.trim().is_empty() {
+                    code_slots[1] = Some(dv);
+                }
+            }
+            "verify" => {
+                if !dv.trim().is_empty() {
+                    code_slots[2] = Some(dv);
+                }
+            }
+            "match" => {
+                if !dv.trim().is_empty() {
+                    code_slots[3] = Some(dv);
+                }
+            }
+            "sas" => {
+                if !dv.trim().is_empty() {
+                    code_slots[4] = Some(dv);
+                }
+            }
+            "otp" => {
+                if !dv.trim().is_empty() {
+                    code_slots[5] = Some(dv);
+                }
+            }
             _ => {}
         }
     }
@@ -118,15 +155,10 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairInfo, &'static str> {
     if host.is_empty() || token.is_empty() {
         return Err("Missing host or token");
     }
-    // Agent --relay-pair links carry a random PIN in code=, not the LAN hash.
-    let code = if relay && device_token {
-        code_in
-    } else {
-        let expected = pair_code(&host, port, &token);
-        if !code_in.is_empty() && code_in != expected {
-            return Err("4-digit code mismatch — verify pairing link");
-        }
-        expected
+    let code = match code_slots.into_iter().flatten().next() {
+        Some(raw_code) => crate::api::normalize_pair_code(&raw_code)
+            .ok_or("Invalid 4-digit pairing code")?,
+        None => String::new(),
     };
     Ok(PairInfo {
         host,
@@ -170,35 +202,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_and_mismatch() {
-        let uri = pair_uri("192.168.1.213", 8770, "abc+123=/xyz", "Liam PC");
+    fn active_pin_roundtrip_and_inactive_omits_code() {
+        // Active /pair/start PIN (independent of legacy deterministic pair_code)
+        let legacy = pair_code("192.168.1.213", 8770, "abc+123=/xyz");
+        let active_pin = if legacy == "0482" { "1357" } else { "0482" };
+        let uri = pair_uri(
+            "192.168.1.213",
+            8770,
+            "abc+123=/xyz",
+            "Liam PC",
+            Some(active_pin),
+        );
         assert!(uri.starts_with("coregauge://pair?v=1&"));
+        assert!(uri.contains(&format!("&code={active_pin}&")));
         let parsed = parse_pair_uri(&uri).unwrap();
         assert_eq!(parsed.host, "192.168.1.213");
         assert_eq!(parsed.port, 8770);
         assert_eq!(parsed.token, "abc+123=/xyz");
         assert_eq!(parsed.name, "Liam PC");
-        assert_eq!(parsed.code.len(), 4);
-        let bad = uri.replace(&format!("code={}", parsed.code), "code=0000");
-        if parsed.code != "0000" {
-            assert!(parse_pair_uri(&bad).is_err());
-        }
+        assert_eq!(parsed.code, active_pin);
+
+        // Inactive PIN omits code= completely and parses with empty code
+        let inactive = pair_uri("192.168.1.213", 8770, "abc+123=/xyz", "Liam PC", None);
+        assert!(!inactive.contains("code="));
+        let parsed_inactive = parse_pair_uri(&inactive).unwrap();
+        assert_eq!(parsed_inactive.host, "192.168.1.213");
+        assert_eq!(parsed_inactive.port, 8770);
+        assert_eq!(parsed_inactive.token, "abc+123=/xyz");
+        assert_eq!(parsed_inactive.name, "Liam PC");
+        assert_eq!(parsed_inactive.code, "");
+
+        // Invalid PIN passed to pair_uri is omitted rather than emitting garbage
+        let bad_pin_uri = pair_uri("192.168.1.213", 8770, "tok", "", Some("abcd"));
+        assert!(!bad_pin_uri.contains("code="));
     }
 
     #[test]
-    fn relay_link_skips_hash() {
+    fn parse_pair_uri_accepts_all_code_keys_and_normalizes_4_ascii_digits() {
+        for key in ["code", "pin", "verify", "match", "sas", "otp"] {
+            let uri = format!(
+                "coregauge://pair?v=1&host=192.168.1.50&port=8770&{key}=04-82&token=tok"
+            );
+            let p = parse_pair_uri(&uri).unwrap();
+            assert_eq!(p.code, "0482", "key={key}");
+
+            let spaced = format!(
+                "coregauge://pair?v=1&host=192.168.1.50&port=8770&{key}=04%2082&token=tok"
+            );
+            assert_eq!(parse_pair_uri(&spaced).unwrap().code, "0482", "key={key}");
+        }
+
+        // Priority: code > pin
+        let both = "coregauge://pair?host=192.168.1.50&port=8770&pin=9999&code=0482&token=tok";
+        assert_eq!(parse_pair_uri(both).unwrap().code, "0482");
+
+        // Empty code param is treated as omitted
+        let empty = "coregauge://pair?host=192.168.1.50&port=8770&code=&token=tok";
+        assert_eq!(parse_pair_uri(empty).unwrap().code, "");
+    }
+
+    #[test]
+    fn parse_pair_uri_rejects_invalid_codes_and_bad_non_ascii_digits() {
+        for bad in ["123", "12345", "12ab", "----", "%D9%A0%D9%A4%D9%A8%D9%A2"] {
+            let uri = format!(
+                "coregauge://pair?v=1&host=192.168.1.50&port=8770&code={bad}&token=tok"
+            );
+            assert!(
+                parse_pair_uri(&uri).is_err(),
+                "expected invalid code rejection for {bad}"
+            );
+        }
+        // Invalid value on alias key is also rejected
+        assert!(parse_pair_uri(
+            "coregauge://pair?host=192.168.1.50&port=8770&otp=12345&token=tok"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn relay_link_accepts_random_pin() {
         let uri = "coregauge://pair?relay=https%3A%2F%2Fr&agentId=a&deviceToken=d&token=t&code=1234&host=1.2.3.4&port=8770";
         let p = parse_pair_uri(uri).unwrap();
         assert_eq!(p.host, "1.2.3.4");
         assert_eq!(p.code, "1234");
-        let good = pair_code("1.2.3.4", 8770, "t");
-        let bad = format!("{:04}", (good.parse::<u32>().unwrap() + 1) % 10000);
-        let lan = format!("coregauge://pair?token=t&code={bad}&host=1.2.3.4&port=8770");
-        assert!(parse_pair_uri(&lan).is_err());
     }
 
     #[test]
-    fn rejects_port_zero() {
+    fn rejects_port_zero_and_missing_fields() {
         assert!(parse_pair_uri("coregauge://pair?host=h&port=0&token=t").is_err());
+        assert!(parse_pair_uri("coregauge://pair?port=8770&token=t").is_err());
+        assert!(parse_pair_uri("coregauge://pair?host=h&port=8770").is_err());
+        assert!(parse_pair_uri("https://example.com?host=h&port=8770&token=t").is_err());
     }
 }

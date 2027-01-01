@@ -631,15 +631,18 @@ fn main() {
         });
     }
     let host_pin = Arc::new(Mutex::new(HostPinState::default()));
+    let selected_pc = Arc::new(Mutex::new(SelectedDiscoveredPc::default()));
     {
         let ui_w = ui.as_weak();
         let settings = settings.clone();
         let host_pin = host_pin.clone();
+        let selected_pc = selected_pc.clone();
         ui.on_toggle_setup(move |show| {
             if let Some(ui) = ui_w.upgrade() {
                 if show {
                     // registry is the source of truth — re-sync the switch
                     ui.set_cfg_start_with_windows(autostart_enabled());
+                    selected_pc.lock().unwrap().clear();
                     // revert toggles and clear any unsubmitted token when the
                     // dialog opens (close-without-save keeps current settings)
                     {
@@ -658,26 +661,11 @@ fn main() {
                             ui.set_pin_pair_port("8770".into());
                         }
                         viewlink::reset(&ui);
-                        let host = if s.remote { s.host.clone() } else { lan_ip() };
-                        if host.is_empty() {
-                            ui.set_pair_uri("".into());
-                            ui.set_pair_code("".into());
-                            ui.set_pair_qr(slint::Image::default());
-                            ui.set_setup_msg("No LAN address \u{2014} connect to a network to pair a device.".into());
-                        } else if !s.token.is_empty() {
-                            let pc = ui.get_pc_name().to_string();
-                            let uri = pairing::pair_uri(&host, s.port, &s.token, &pc);
-                            let code = pairing::pair_code(&host, s.port, &s.token);
-                            ui.set_pair_uri(uri.clone().into());
-                            ui.set_pair_code(pairing::format_code_spaced(&code).into());
-                            if let Some(img) = pairing::qr_image(&uri, 4) {
-                                ui.set_pair_qr(img);
-                            }
-                        } else {
-                            ui.set_pair_uri("".into());
-                            ui.set_pair_code("".into());
-                            ui.set_pair_qr(slint::Image::default());
-                        }
+                    }
+                    // Seed host QR without code= until /pair/start returns the active PIN.
+                    let active_code = host_pin.lock().unwrap().active_code();
+                    if !refresh_host_pair_qr(&ui, &settings, active_code.as_deref()) && lan_ip().is_empty() {
+                        ui.set_setup_msg("No LAN address \u{2014} connect to a network to pair a device.".into());
                     }
                     start_host_pin_request(&ui, &settings, &host_pin, true);
                 }
@@ -743,12 +731,15 @@ fn main() {
     }
     {
         let ui_w = ui.as_weak();
+        let selected_pc = selected_pc.clone();
         ui.on_scan_lan(move || {
             let Some(ui) = ui_w.upgrade() else { return };
             if ui.get_lan_scanning() {
                 return;
             }
+            selected_pc.lock().unwrap().clear();
             ui.set_lan_scanning(true);
+            ui.set_lan_scan_has_duplicates(false);
             ui.set_lan_scan_status("Scanning your local network\u{2026}".into());
             let ui_w = ui.as_weak();
             let _ = discover::scan_lan_async(move |res| {
@@ -759,12 +750,15 @@ fn main() {
                         Ok(rows) => {
                             let total = rows.len();
                             let ready = rows.iter().filter(|r| r.ready).count();
+                            let has_dups = rows.iter().any(|r| r.duplicate_agent_id);
                             let ui_rows: Vec<DiscoveredPcRow> =
                                 rows.iter().map(discovered_pc_row).collect();
+                            ui.set_lan_scan_has_duplicates(has_dups);
                             ui.set_discovered_pcs(ModelRc::new(VecModel::from(ui_rows)));
                             ui.set_lan_scan_status(lan_scan_status_text(total, ready).into());
                         }
                         Err(e) => {
+                            ui.set_lan_scan_has_duplicates(false);
                             ui.set_discovered_pcs(ModelRc::new(VecModel::from(Vec::new())));
                             ui.set_lan_scan_status(e.into());
                         }
@@ -775,19 +769,29 @@ fn main() {
     }
     {
         let ui_w = ui.as_weak();
-        ui.on_select_discovered_pc(move |host, port| {
+        let selected_pc = selected_pc.clone();
+        ui.on_select_discovered_pc(move |host, port, agent_id, duplicate_agent_id| {
             let Some(ui) = ui_w.upgrade() else { return };
+            let parsed_port = port.trim().parse::<u16>().unwrap_or(0);
+            selected_pc
+                .lock()
+                .unwrap()
+                .set(host.as_str(), parsed_port, agent_id.as_str());
             ui.set_pin_pair_host(host);
             ui.set_pin_pair_port(port);
             ui.set_pin_pair_error(false);
-            ui.set_pin_pair_status(
-                "PC selected \u{2014} enter the 4-digit code shown on that PC.".into(),
-            );
+            let status = if duplicate_agent_id {
+                "PC selected \u{2014} warning: another IP reported the same PC ID. Verify this IP on the PC screen before entering the 4-digit code."
+            } else {
+                "PC selected \u{2014} enter the 4-digit code shown on that PC."
+            };
+            ui.set_pin_pair_status(status.into());
         });
     }
     {
         let ui_w = ui.as_weak();
         let settings = settings.clone();
+        let selected_pc = selected_pc.clone();
         ui.on_pair_by_pin(move || {
             let Some(ui) = ui_w.upgrade() else { return };
             if ui.get_pin_pair_busy() {
@@ -822,15 +826,27 @@ fn main() {
             } else {
                 label_raw
             };
+            let expected_agent_id = selected_pc
+                .lock()
+                .unwrap()
+                .expected_agent_id_for(&host, port);
             ui.set_pin_pair_busy(true);
             ui.set_pin_pair_error(false);
             ui.set_pin_pair_status("Pairing\u{2026}".into());
             let ui_w = ui.as_weak();
             let settings = settings.clone();
+            let selected_pc = selected_pc.clone();
             std::thread::spawn(move || {
-                let res = api::pair(&host, port, &code_raw, &label);
+                let res = api::pair_with_expected_agent(
+                    &host,
+                    port,
+                    &code_raw,
+                    &label,
+                    expected_agent_id.as_deref(),
+                );
                 match res {
                     Ok(paired) => {
+                        selected_pc.lock().unwrap().clear();
                         let snap_settings = {
                             let mut s = settings.lock().unwrap();
                             apply_paired_to_settings(&mut s, &host, port, &paired);
@@ -891,8 +907,13 @@ fn main() {
                     ui.set_cfg_host(info.host.into());
                     ui.set_cfg_port(info.port.to_string().into());
                     ui.set_cfg_token(info.token.into());
-                    ui.set_pair_match_code(pairing::format_code_spaced(&info.code).into());
-                    ui.set_setup_msg("Pairing link applied — confirm the 4 digits match, then click Save.".into());
+                    if info.code.is_empty() {
+                        ui.set_pair_match_code("".into());
+                        ui.set_setup_msg("Pairing link applied — click Save to connect.".into());
+                    } else {
+                        ui.set_pair_match_code(pairing::format_code_spaced(&info.code).into());
+                        ui.set_setup_msg("Pairing link applied — confirm the 4 digits match, then click Save.".into());
+                    }
                 }
                 Err(msg) => {
                     ui.set_pair_match_code("".into());
@@ -1173,6 +1194,7 @@ fn main() {
     let ui_w = ui.as_weak();
     let shared_for_hooks = shared.clone();
     let shared = shared.clone();
+    let settings_for_pin = settings.clone();
     let settings = settings.clone();
     // Generation of the last rendered snapshot; gauges re-render only when
     // the poller stores a NEW snapshot. With the default 3 s poll, re-rendering
@@ -1457,6 +1479,7 @@ fn main() {
     if !no_timer {
         let ui_w = ui.as_weak();
         let host_pin = host_pin.clone();
+        let settings = settings_for_pin;
         pin_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
             let Some(ui) = ui_w.upgrade() else { return };
             let disp = {
@@ -1467,6 +1490,9 @@ fn main() {
                 st.tick(Instant::now())
             };
             apply_pin_display(&ui, &disp);
+            if !disp.active {
+                refresh_host_pair_qr(&ui, &settings, None);
+            }
         });
     }
 
@@ -2569,6 +2595,18 @@ impl HostPinState {
         self.expires_at.is_some()
     }
 
+    fn active_code(&self) -> Option<String> {
+        if self
+            .expires_at
+            .is_some_and(|deadline| Instant::now() < deadline)
+            && !self.code.is_empty()
+        {
+            Some(self.code.clone())
+        } else {
+            None
+        }
+    }
+
     /// Advance countdown to `now` and compute the UI display fields.
     fn tick(&mut self, now: Instant) -> PinDisplay {
         if let Some(deadline) = self.expires_at {
@@ -2620,6 +2658,109 @@ fn apply_pin_display(ui: &AppWindow, disp: &PinDisplay) {
     }
 }
 
+/// Tracks the currently selected LAN scan row so PIN pairing enforces
+/// `expected_agent_id` when pairing with that normalized `(host, port)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SelectedDiscoveredPc {
+    host: String,
+    port: u16,
+    agent_id: String,
+}
+
+impl SelectedDiscoveredPc {
+    fn set(&mut self, host: &str, port: u16, agent_id: &str) {
+        self.host = host.trim().to_string();
+        self.port = port;
+        self.agent_id = agent_id.trim().to_string();
+    }
+
+    fn clear(&mut self) {
+        self.host.clear();
+        self.port = 0;
+        self.agent_id.clear();
+    }
+
+    fn expected_agent_id_for(&self, host: &str, port: u16) -> Option<String> {
+        if self.agent_id.is_empty() || self.host.is_empty() || self.port != port {
+            return None;
+        }
+        if api::normalize_pair_ip(host) == api::normalize_pair_ip(&self.host) {
+            Some(self.agent_id.clone())
+        } else {
+            None
+        }
+    }
+}
+
+/// Pure host QR / pairing link payload derived from this PC's local agent
+/// plus the currently active `/pair/start` PIN (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostPairLink {
+    uri: String,
+    code_spaced: String,
+}
+
+fn build_host_pair_link(
+    lan_host: &str,
+    port: u16,
+    token: &str,
+    pc_name: &str,
+    active_pin: Option<&str>,
+) -> Option<HostPairLink> {
+    let host = lan_host.trim();
+    if host.is_empty() || token.is_empty() || port == 0 {
+        return None;
+    }
+    let norm_pin = active_pin.and_then(api::normalize_pair_code);
+    let uri = pairing::pair_uri(host, port, token, pc_name, norm_pin.as_deref());
+    let code_spaced = norm_pin
+        .as_deref()
+        .map(pairing::format_code_spaced)
+        .unwrap_or_default();
+    Some(HostPairLink { uri, code_spaced })
+}
+
+fn host_pc_name(remote: bool, ui_pc_name: &str) -> String {
+    if !remote && !ui_pc_name.trim().is_empty() {
+        ui_pc_name.trim().to_string()
+    } else {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
+/// Sync the host "Pair a device" QR image and link with THIS PC's local agent
+/// and the active `/pair/start` PIN (`None` omits `code=` from the link).
+/// Returns true if a valid host pairing link is present.
+fn refresh_host_pair_qr(
+    ui: &AppWindow,
+    settings: &Arc<Mutex<Settings>>,
+    active_pin: Option<&str>,
+) -> bool {
+    let (port, token) = local_agent_conn(settings);
+    let remote = settings.lock().unwrap().remote;
+    let host = lan_ip();
+    let pc = host_pc_name(remote, ui.get_pc_name().as_str());
+    match build_host_pair_link(&host, port, &token, &pc, active_pin) {
+        Some(link) => {
+            let changed = ui.get_pair_uri().as_str() != link.uri.as_str();
+            set_str_if_changed!(ui, get_pair_uri, set_pair_uri, link.uri.as_str());
+            set_str_if_changed!(ui, get_pair_code, set_pair_code, link.code_spaced.as_str());
+            if changed {
+                if let Some(img) = pairing::qr_image(&link.uri, 4) {
+                    ui.set_pair_qr(img);
+                }
+            }
+            true
+        }
+        None => {
+            set_str_if_changed!(ui, get_pair_uri, set_pair_uri, "");
+            set_str_if_changed!(ui, get_pair_code, set_pair_code, "");
+            ui.set_pair_qr(slint::Image::default());
+            false
+        }
+    }
+}
+
 /// Port and master token for THIS PC's local agent (used by loopback-only
 /// host pairing calls even when the UI is currently watching a remote PC).
 fn local_agent_conn(settings: &Arc<Mutex<Settings>>) -> (u16, String) {
@@ -2651,6 +2792,7 @@ fn start_host_pin_request(
             st.tick(Instant::now())
         };
         apply_pin_display(ui, &disp);
+        refresh_host_pair_qr(ui, settings, None);
         ui.set_host_pin_status("Local agent is not configured on this PC.".into());
         return;
     }
@@ -2658,6 +2800,7 @@ fn start_host_pin_request(
     ui.set_host_pin_status("".into());
     let ui_w = ui.as_weak();
     let host_pin = host_pin.clone();
+    let settings = settings.clone();
     std::thread::spawn(move || {
         let client = AgentClient::new("127.0.0.1", port, token);
         let pin_res = client.pair_start();
@@ -2672,12 +2815,18 @@ fn start_host_pin_request(
             ui.set_host_pin_busy(false);
             match pin_res {
                 Ok(started) => {
+                    let active_code = started.code.clone();
                     let disp = {
                         let mut st = host_pin.lock().unwrap();
                         st.set_active(started.code, started.expires_in, now);
                         st.tick(now)
                     };
                     apply_pin_display(&ui, &disp);
+                    refresh_host_pair_qr(
+                        &ui,
+                        &settings,
+                        disp.active.then_some(active_code.as_str()),
+                    );
                     match devs_res {
                         Some(Ok(devs)) => {
                             let rows: Vec<PairedDeviceRow> =
@@ -2702,6 +2851,7 @@ fn start_host_pin_request(
                         st.tick(now)
                     };
                     apply_pin_display(&ui, &disp);
+                    refresh_host_pair_qr(&ui, &settings, None);
                     ui.set_host_pin_status(format!("Could not start pairing code: {e}").into());
                 }
             }
@@ -2779,7 +2929,9 @@ fn discovered_pc_row(row: &discover::DiscoveredRow) -> DiscoveredPcRow {
         host: row.host.clone().into(),
         port: row.port.to_string().into(),
         host_port: row.host_port.clone().into(),
+        agent_id: row.agent_id.clone().into(),
         ready: row.ready,
+        duplicate_agent_id: row.duplicate_agent_id,
     }
 }
 
@@ -3242,5 +3394,77 @@ mod tests {
         });
         assert_eq!(row.label.as_str(), "Paired Device");
         assert_eq!(row.detail.as_str(), "10.0.0.15 \u{00b7} Paired 2026-12-30 10:00 UTC");
+    }
+
+    #[test]
+    fn host_pair_link_carries_active_pin_and_omits_when_inactive() {
+        let active = build_host_pair_link(
+            "192.168.1.50",
+            8770,
+            "secret-tok",
+            "Gaming PC",
+            Some("0482"),
+        )
+        .unwrap();
+        assert!(active.uri.contains("&code=0482&"));
+        assert_eq!(active.code_spaced, "0 4 8 2");
+        let parsed = pairing::parse_pair_uri(&active.uri).unwrap();
+        assert_eq!(parsed.code, "0482");
+        assert_eq!(parsed.host, "192.168.1.50");
+        assert_eq!(parsed.port, 8770);
+
+        let inactive = build_host_pair_link(
+            "192.168.1.50",
+            8770,
+            "secret-tok",
+            "Gaming PC",
+            None,
+        )
+        .unwrap();
+        assert!(!inactive.uri.contains("code="));
+        assert_eq!(inactive.code_spaced, "");
+        let parsed_inactive = pairing::parse_pair_uri(&inactive.uri).unwrap();
+        assert_eq!(parsed_inactive.code, "");
+
+        assert!(build_host_pair_link("", 8770, "tok", "PC", Some("0482")).is_none());
+        assert!(build_host_pair_link("192.168.1.50", 8770, "", "PC", Some("0482")).is_none());
+    }
+
+    #[test]
+    fn selected_discovered_pc_matches_expected_agent_id_and_flags_duplicates() {
+        let mut sel = SelectedDiscoveredPc::default();
+        assert_eq!(sel.expected_agent_id_for("192.168.1.50", 8770), None);
+
+        sel.set("192.168.1.50", 8770, "aid-desktop");
+        assert_eq!(
+            sel.expected_agent_id_for("192.168.1.50", 8770).as_deref(),
+            Some("aid-desktop")
+        );
+        // Normalized IPv4-mapped IPv6 matches the same endpoint
+        assert_eq!(
+            sel.expected_agent_id_for("::ffff:192.168.1.50", 8770).as_deref(),
+            Some("aid-desktop")
+        );
+        // Different IP or port does not reuse the selected agentId
+        assert_eq!(sel.expected_agent_id_for("192.168.1.51", 8770), None);
+        assert_eq!(sel.expected_agent_id_for("192.168.1.50", 8771), None);
+
+        sel.clear();
+        assert_eq!(sel.expected_agent_id_for("192.168.1.50", 8770), None);
+
+        let drow = discover::DiscoveredRow {
+            pc_name: "Desk".into(),
+            host: "192.168.1.50".into(),
+            port: 8770,
+            host_port: "192.168.1.50:8770".into(),
+            agent_id: "aid-dup".into(),
+            ready: true,
+            expires_in: 90,
+            duplicate_agent_id: true,
+        };
+        let ui_row = discovered_pc_row(&drow);
+        assert_eq!(ui_row.agent_id.as_str(), "aid-dup");
+        assert!(ui_row.duplicate_agent_id);
+        assert!(ui_row.ready);
     }
 }

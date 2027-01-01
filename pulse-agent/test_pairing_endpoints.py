@@ -7,22 +7,30 @@ Handler instance for 408 stalled-body coverage and a non-loopback client
 address wrapper for POST /pair/start loopback enforcement.
 
 Covers:
+  - Canonical PBKDF2-HMAC-SHA256 pairing proof vector
   - GET /pair/discover shape, no auth needed, never exposes `code`/`token`,
-    no `note_activity()`, countdown & idle/expired/cooldown states
-  - Relay-proxy 403 (`pairing is LAN-only`) on all three `/pair*` routes
+    exposes 32-hex `pairNonce` ONLY while pairing=True, clears on expiry/
+    consumption/lockout, no `note_activity()`
+  - Relay-proxy 403 (`pairing is LAN-only`) on all `/pair*` routes
   - POST /pair/start non-loopback 403 (`loopback only`), loopback IPv6/IPv4
     acceptance, 401 (`unauthorized`), empty body `{}` handling, cooldown reset
-  - POST /pair invalid code/label format 400 (before attempt counting),
-    code & label normalization, wrong PIN 1..4 -> 401 with remainingAttempts,
-    5th wrong -> 429 + 60 s cooldown, expiry -> 403, one-shot reuse -> 403
+  - POST /pair plaintext `code` 400 (`host-bound pairing proof required`),
+    invalid proof/nonce/label format 400 (before attempt counting), stale nonce
+    403 (`pairing session changed`, burns 0 attempts), forwarded proof bound to
+    wrong IP rejected via `getsockname()`, wrong proof 1..4 -> 401 with
+    remainingAttempts, 5th wrong -> 429 + 60 s cooldown, expiry -> 403,
+    one-shot reuse -> 403
   - 64-hex token works on GET /snapshot (and stops working after revoke)
   - paired_devices.json holds only SHA-256 (never plaintext); agent.log never
-    contains any PIN or plaintext token
+    contains any PIN, proof, plaintext token, relay deviceToken, or view key
   - Framing errors on /pair* (400 TE/CL, 413 body too large, 408 request
     timeout, connection closed) and bad JSON messages (malformed JSON,
     non-object JSON, deep nesting)
   - Best-effort inline relay deviceToken mint (201 appends relayUrl +
-    deviceToken; failure is non-fatal) and `--pair` CLI (`lan_pair`)
+    deviceToken, persists deviceTokenId; failure is non-fatal), scoped
+    POST /relay/device-token recording, and full POST /pair/revoke (relay
+    DELETE 200/404/502 + view_key.json rotation only when present)
+  - `--pair` CLI (`lan_pair`)
 
 Usage:  python test_pairing_endpoints.py
 """
@@ -49,8 +57,18 @@ PASS = FAIL = 0
 UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
+HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PIN4_RE = re.compile(r"^[0-9]{4}$")
+
+CANON_NONCE = "0123456789abcdef0123456789abcdef"
+CANON_PROOF = "5370e76677509f3df70396271b01189999a9fee18c0e10dd6ea07748a04115b0"
+OTHER_NONCE = "fedcba9876543210fedcba9876543210"
+BAD_PROOF = "0" * 64
+
+
+def proof_for(pin, ip, port, nonce):
+    return A.compute_pairing_proof(pin, ip, port, nonce)
 
 
 def check(name, ok, detail=""):
@@ -198,7 +216,9 @@ def make_server(tmpdir, *, master_token, agent_id, clock, wall,
 def main():
     tmpdir = tempfile.mkdtemp(prefix="pulse_pair_ep_")
     old_log_path = A.LOG_PATH
+    old_view_key_path = A.VIEW_KEY_PATH
     A.LOG_PATH = os.path.join(tmpdir, "agent.log")
+    A.VIEW_KEY_PATH = os.path.join(tmpdir, "view_key.json")
     mono = [10000.0]
     wall = [1767200000.0]
     clock = lambda: mono[0]  # noqa: E731
@@ -253,18 +273,30 @@ def main():
     )
     port_v6 = srv_v6.server_address[1]
 
+    def discover_nonce(p=port):
+        st_d, d_d, _ = http_req(p, "GET", "/pair/discover")
+        assert st_d == 200 and d_d.get("pairing") is True, (st_d, d_d)
+        return d_d["pairNonce"]
+
     try:
-        # ---- 1. GET /pair/discover: idle shape, no auth, no code, no activity ----
+        # ---- 0. Canonical PBKDF2-HMAC-SHA256 vector ----
+        check(
+            "canonical PBKDF2-HMAC-SHA256 pairing proof vector matches",
+            proof_for("0482", "192.168.1.50", 8770, CANON_NONCE) == CANON_PROOF
+            and proof_for("0482", "::ffff:192.168.1.50", 8770, CANON_NONCE) == CANON_PROOF,
+        )
+
+        # ---- 1. GET /pair/discover: idle shape, no auth, no code/pairNonce, no activity ----
         st, d, _ = http_req(port, "GET", "/pair/discover")
         check("discover idle -> 200 without auth", st == 200, (st, d))
         check(
-            "discover exact keys {ok,version,pcName,agentId,pairing,expiresIn}",
+            "discover idle exact keys {ok,version,pcName,agentId,pairing,expiresIn} (no pairNonce)",
             isinstance(d, dict)
             and set(d.keys()) == {"ok", "version", "pcName", "agentId", "pairing", "expiresIn"},
             d,
         )
         check(
-            "discover idle values + never exposes code/token",
+            "discover idle values + never exposes code/token/pairNonce",
             isinstance(d, dict)
             and d.get("ok") is True
             and d.get("version") == 1
@@ -273,7 +305,8 @@ def main():
             and d.get("pairing") is False
             and d.get("expiresIn") == 0
             and "code" not in d
-            and "token" not in d,
+            and "token" not in d
+            and "pairNonce" not in d,
             d,
         )
         check("discover does not call note_activity", activity[0] == 0, activity[0])
@@ -293,7 +326,7 @@ def main():
         )
         st, e, _ = http_req(port, "POST", "/pair", body={"code": "1234"}, headers=relay_hdr)
         check(
-            "relay POST /pair -> 403 pairing is LAN-only",
+            "relay POST /pair (even with plaintext code) -> 403 pairing is LAN-only",
             st == 403 and e == {"ok": False, "error": "pairing is LAN-only"},
             (st, e),
         )
@@ -377,15 +410,21 @@ def main():
         if isinstance(s_v6, dict) and s_v6.get("code"):
             secrets_seen.append(s_v6["code"])
 
-        # ---- 4. POST /pair when inactive (unauthenticated -> 403, NOT 401) ----
+        # ---- 4. POST /pair when inactive: plaintext code -> 400; valid proof shape -> 403 ----
         st, e, _ = http_req(port, "POST", "/pair", body={"code": "1234"})
+        check(
+            "POST /pair plaintext code (even when inactive) -> 400 host-bound pairing proof required",
+            st == 400 and e == {"ok": False, "error": "host-bound pairing proof required"},
+            (st, e),
+        )
+        st, e, _ = http_req(port, "POST", "/pair", body={"proof": BAD_PROOF, "nonce": CANON_NONCE})
         check(
             "POST /pair inactive (no auth) -> 403 pairing not active",
             st == 403 and e == {"ok": False, "error": "pairing not active"},
             (st, e),
         )
 
-        # ---- 5. Start session + discover active + wrong PIN 1..4 + 5th -> 429 cooldown ----
+        # ---- 5. Start session + discover active + plaintext/format/stale-nonce/wrong-proof + 429 cooldown ----
         st, started, _ = http_req(
             port,
             "POST",
@@ -406,56 +445,85 @@ def main():
         pin1 = started["code"]
         secrets_seen.append(pin1)
 
-        # Discover active: still no `code`, pairing=True, expiresIn=120
+        # Discover active: still no `code`, pairing=True, expiresIn=120, 32-hex pairNonce
         st, d, _ = http_req(port, "GET", "/pair/discover")
+        nonce1 = d.get("pairNonce") if isinstance(d, dict) else None
         check(
-            "discover active -> pairing=True, expiresIn=120, no code",
+            "discover active -> pairing=True, expiresIn=120, 32-hex pairNonce, no code",
             st == 200
-            and set(d.keys()) == {"ok", "version", "pcName", "agentId", "pairing", "expiresIn"}
+            and set(d.keys()) == {"ok", "version", "pcName", "agentId", "pairing", "expiresIn", "pairNonce"}
             and d["pairing"] is True
             and d["expiresIn"] == 120
+            and bool(HEX32_RE.fullmatch(nonce1 or ""))
             and "code" not in d
             and pin1 not in json.dumps(d),
             (st, d),
         )
+        good1 = proof_for(pin1, "127.0.0.1", port, nonce1)
+        forwarded1 = proof_for(pin1, "192.168.1.99", port, nonce1)
+        secrets_seen.extend([good1, forwarded1])
 
-        # Bad code/label formats -> 400 BEFORE attempt counting
+        # Plaintext "code" key rejected with 400 (burns 0 attempts)
+        st, e, _ = http_req(port, "POST", "/pair", body={"code": pin1})
+        check(
+            "POST /pair bare plaintext code -> 400 host-bound pairing proof required",
+            st == 400 and e == {"ok": False, "error": "host-bound pairing proof required"},
+            (st, e),
+        )
+        st, e, _ = http_req(port, "POST", "/pair", body={"code": pin1, "proof": good1, "nonce": nonce1})
+        check(
+            "POST /pair with code key alongside proof -> 400 host-bound pairing proof required",
+            st == 400 and e == {"ok": False, "error": "host-bound pairing proof required"},
+            (st, e),
+        )
+
+        # Bad proof/nonce/label formats -> 400 BEFORE attempt counting
         bad_payloads = [
             {},
-            {"code": ""},
-            {"code": "123"},
-            {"code": "12345"},
-            {"code": "abcd"},
-            {"code": 1234},
-            {"code": None},
-            {"code": "1234", "label": 123},
-            {"code": "1234", "label": ["a"]},
-            {"code": "1234", "label": {"x": 1}},
+            {"proof": ""},
+            {"proof": "1234", "nonce": nonce1},
+            {"proof": "A" * 64, "nonce": nonce1},
+            {"proof": BAD_PROOF, "nonce": "short"},
+            {"proof": BAD_PROOF, "nonce": nonce1.upper()},
+            {"proof": 1234, "nonce": nonce1},
+            {"proof": None, "nonce": nonce1},
+            {"proof": BAD_PROOF, "nonce": nonce1, "label": 123},
+            {"proof": BAD_PROOF, "nonce": nonce1, "label": ["a"]},
+            {"proof": BAD_PROOF, "nonce": nonce1, "label": {"x": 1}},
         ]
         all_400 = True
         bad_detail = None
         for payload in bad_payloads:
             st, e, _ = http_req(port, "POST", "/pair", body=payload)
-            if not (st == 400 and e == {"ok": False, "error": "invalid pairing code format"}):
+            if not (st == 400 and e == {"ok": False, "error": "invalid pairing proof format"}):
                 all_400 = False
                 bad_detail = (payload, st, e)
                 break
-        check("POST /pair bad code/label formats -> 400 invalid pairing code format", all_400, bad_detail)
+        check("POST /pair bad proof/nonce/label formats -> 400 invalid pairing proof format", all_400, bad_detail)
 
-        # Empty body on POST /pair parses as {} -> 400 invalid pairing code format
+        # Empty body on POST /pair parses as {} -> 400 invalid pairing proof format
         st, e, _ = http_req(port, "POST", "/pair", raw_body=b"")
         check(
-            "POST /pair empty body -> 400 invalid pairing code format",
-            st == 400 and e == {"ok": False, "error": "invalid pairing code format"},
+            "POST /pair empty body -> 400 invalid pairing proof format",
+            st == 400 and e == {"ok": False, "error": "invalid pairing proof format"},
             (st, e),
         )
 
-        # Wrong PIN 1..4 -> 401 with remainingAttempts 4..1 (confirm bad formats didn't burn attempts)
-        wrong = "9999" if pin1 != "9999" else "0000"
-        for expected_rem in (4, 3, 2, 1):
-            st, e, _ = http_req(port, "POST", "/pair", body={"code": wrong})
+        # Stale/mismatched nonce -> 403 pairing session changed (burns 0 attempts)
+        st, e, _ = http_req(port, "POST", "/pair", body={"proof": good1, "nonce": OTHER_NONCE})
+        check(
+            "POST /pair stale nonce -> 403 pairing session changed (no attempt burned)",
+            st == 403 and e == {"ok": False, "error": "pairing session changed"},
+            (st, e),
+        )
+
+        # Wrong proofs 1..4 (attempt 1 uses a forwarded proof for wrong IP 192.168.1.99)
+        # -> 401 with remainingAttempts 4..1 (confirming bad formats & stale nonce burned 0)
+        for idx, expected_rem in enumerate((4, 3, 2, 1), start=1):
+            wrong_p = forwarded1 if idx == 1 else BAD_PROOF
+            st, e, _ = http_req(port, "POST", "/pair", body={"proof": wrong_p, "nonce": nonce1})
             check(
-                f"wrong PIN attempt {5 - expected_rem} -> 401 remainingAttempts={expected_rem}",
+                f"wrong proof attempt {idx} -> 401 remainingAttempts={expected_rem}",
                 st == 401
                 and e == {
                     "ok": False,
@@ -465,25 +533,25 @@ def main():
                 (st, e),
             )
 
-        # 5th wrong PIN -> 429 + 60 s cooldown + PIN cleared
+        # 5th wrong proof -> 429 + 60 s cooldown + PIN & pairNonce cleared
         mono[0] = 10010.0
-        st, e, _ = http_req(port, "POST", "/pair", body={"code": wrong})
+        st, e, _ = http_req(port, "POST", "/pair", body={"proof": BAD_PROOF, "nonce": nonce1})
         check(
-            "5th wrong PIN -> 429 too many attempts + retryAfter=60",
+            "5th wrong proof -> 429 too many attempts + retryAfter=60",
             st == 429
             and e == {"ok": False, "error": "too many attempts", "retryAfter": 60},
             (st, e),
         )
 
-        # During cooldown: discover reports inactive, and even the old valid PIN gets 429
+        # During cooldown: discover reports inactive without pairNonce; valid proof gets 429
         st, d, _ = http_req(port, "GET", "/pair/discover")
         check(
-            "discover during cooldown -> pairing=False, expiresIn=0",
-            st == 200 and d["pairing"] is False and d["expiresIn"] == 0,
+            "discover during cooldown -> pairing=False, expiresIn=0, no pairNonce",
+            st == 200 and d["pairing"] is False and d["expiresIn"] == 0 and "pairNonce" not in d,
             (st, d),
         )
         mono[0] = 10035.5  # 34.5 s remaining -> ceil = 35
-        st, e, _ = http_req(port, "POST", "/pair", body={"code": pin1})
+        st, e, _ = http_req(port, "POST", "/pair", body={"proof": good1, "nonce": nonce1})
         check(
             "POST /pair during cooldown -> 429 retryAfter=35",
             st == 429
@@ -491,7 +559,7 @@ def main():
             (st, e),
         )
         mono[0] = 10069.9  # 0.1 s remaining -> ceil = 1
-        st, e, _ = http_req(port, "POST", "/pair", body={"code": pin1})
+        st, e, _ = http_req(port, "POST", "/pair", body={"proof": good1, "nonce": nonce1})
         check(
             "POST /pair near end of cooldown -> 429 retryAfter=1",
             st == 429
@@ -500,14 +568,14 @@ def main():
         )
         # After 60 s cooldown expires: PIN was cleared -> 403 pairing not active
         mono[0] = 10070.0
-        st, e, _ = http_req(port, "POST", "/pair", body={"code": pin1})
+        st, e, _ = http_req(port, "POST", "/pair", body={"proof": good1, "nonce": nonce1})
         check(
             "POST /pair after 60 s cooldown -> 403 pairing not active",
             st == 403 and e == {"ok": False, "error": "pairing not active"},
             (st, e),
         )
 
-        # ---- 6. Expiry after 120 s -> 403 ----
+        # ---- 6. Expiry after 120 s -> 403 and pairNonce cleared ----
         mono[0] = 11000.0
         st, started2, _ = http_req(
             port,
@@ -517,21 +585,35 @@ def main():
             headers={"X-Pulse-Token": master_token},
         )
         pin2 = started2["code"]
+        nonce2 = discover_nonce()
         secrets_seen.append(pin2)
         mono[0] = 11119.2  # 0.8 s left -> ceil = 1
         st, d, _ = http_req(port, "GET", "/pair/discover")
-        check("discover at t+119.2s -> pairing=True, expiresIn=1", st == 200 and d["pairing"] is True and d["expiresIn"] == 1, (st, d))
+        check(
+            "discover at t+119.2s -> pairing=True, expiresIn=1, pairNonce intact",
+            st == 200 and d["pairing"] is True and d["expiresIn"] == 1 and d.get("pairNonce") == nonce2,
+            (st, d),
+        )
         mono[0] = 11120.0  # exact expiry
         st, d, _ = http_req(port, "GET", "/pair/discover")
-        check("discover at t+120.0s -> pairing=False, expiresIn=0", st == 200 and d["pairing"] is False and d["expiresIn"] == 0, (st, d))
-        st, e, _ = http_req(port, "POST", "/pair", body={"code": pin2})
+        check(
+            "discover at t+120.0s -> pairing=False, expiresIn=0, no pairNonce",
+            st == 200 and d["pairing"] is False and d["expiresIn"] == 0 and "pairNonce" not in d,
+            (st, d),
+        )
+        st, e, _ = http_req(
+            port,
+            "POST",
+            "/pair",
+            body={"proof": proof_for(pin2, "127.0.0.1", port, nonce2), "nonce": nonce2},
+        )
         check(
             "POST /pair after 120 s expiry -> 403 pairing not active",
             st == 403 and e == {"ok": False, "error": "pairing not active"},
             (st, e),
         )
 
-        # ---- 7. Successful pair: code/label normalization, one-shot reuse fails, token on /snapshot, SHA-256 only on disk ----
+        # ---- 7. Successful pair: host-bound proof, label normalization, one-shot reuse, /snapshot, SHA-256 on disk ----
         mono[0] = 12000.0
         st, started3, _ = http_req(
             port,
@@ -541,17 +623,18 @@ def main():
             headers={"X-Pulse-Token": master_token},
         )
         pin3 = started3["code"]
-        secrets_seen.append(pin3)
-        formatted_pin3 = f"  {pin3[:2]}-{pin3[2:]} \t"
+        nonce3 = discover_nonce()
+        proof3 = proof_for(pin3, "127.0.0.1", port, nonce3)
+        secrets_seen.extend([pin3, proof3])
         dirty_label = "  \x00\x1fLiam's\x7f Desktop " + ("X" * 80)
         st, paired, _ = http_req(
             port,
             "POST",
             "/pair",
-            body={"code": formatted_pin3, "label": dirty_label},
+            body={"proof": proof3, "nonce": nonce3, "label": dirty_label},
         )
         check(
-            "POST /pair with formatted code & noisy label -> 200 exact keys",
+            "POST /pair with host-bound proof & noisy label -> 200 exact keys",
             st == 200
             and isinstance(paired, dict)
             and set(paired.keys()) == {"ok", "version", "token", "clientId", "pcName", "agentId"}
@@ -568,16 +651,16 @@ def main():
         secrets_seen.append(tok3)
 
         # One-shot reuse immediately fails with 403
-        st, e, _ = http_req(port, "POST", "/pair", body={"code": pin3})
+        st, e, _ = http_req(port, "POST", "/pair", body={"proof": proof3, "nonce": nonce3})
         check(
-            "one-shot reuse of redeemed PIN -> 403 pairing not active",
+            "one-shot reuse of redeemed proof -> 403 pairing not active",
             st == 403 and e == {"ok": False, "error": "pairing not active"},
             (st, e),
         )
         st, d, _ = http_req(port, "GET", "/pair/discover")
         check(
-            "discover after redeem -> pairing=False, expiresIn=0",
-            st == 200 and d["pairing"] is False and d["expiresIn"] == 0,
+            "discover after redeem -> pairing=False, expiresIn=0, no pairNonce",
+            st == 200 and d["pairing"] is False and d["expiresIn"] == 0 and "pairNonce" not in d,
             (st, d),
         )
 
@@ -614,8 +697,10 @@ def main():
         mono[0] = 12100.0
         st, started4, _ = http_req(port, "POST", "/pair/start", body={}, headers={"X-Pulse-Token": master_token})
         pin4 = started4["code"]
-        secrets_seen.append(pin4)
-        st, paired4, _ = http_req(port, "POST", "/pair", body={"code": pin4, "label": None})
+        nonce4 = discover_nonce()
+        proof4 = proof_for(pin4, "127.0.0.1", port, nonce4)
+        secrets_seen.extend([pin4, proof4])
+        st, paired4, _ = http_req(port, "POST", "/pair", body={"proof": proof4, "nonce": nonce4, "label": None})
         check("POST /pair with label:null -> 200", st == 200 and paired4.get("ok") is True, (st, paired4))
         secrets_seen.append(paired4["token"])
         disk_obj2 = json.loads(open(devices_path, "r", encoding="utf-8").read())
@@ -630,7 +715,6 @@ def main():
         check("master token still 200 after paired revoke", st == 200, st)
 
         # ---- 8. Framing errors (400 / 413 / 408) + connection close ----
-        # GET /pair/discover: Transfer-Encoding: chunked -> 400 + close
         st, _h, body, closed = raw_exchange(
             port,
             b"GET /pair/discover HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
@@ -641,7 +725,6 @@ def main():
             (st, body, closed),
         )
 
-        # GET /pair/discover: invalid Content-Length -> 400 + close
         st, _h, body, closed = raw_exchange(
             port,
             b"GET /pair/discover HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: nope\r\n\r\n",
@@ -652,7 +735,6 @@ def main():
             (st, body, closed),
         )
 
-        # GET /pair/discover: ambiguous duplicate Content-Length -> 400 + close
         st, _h, body, closed = raw_exchange(
             port,
             b"GET /pair/discover HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
@@ -663,7 +745,6 @@ def main():
             (st, body, closed),
         )
 
-        # POST /pair and POST /pair/start framing errors: TE, bad CL, ambiguous CL, 413
         for route in ("/pair", "/pair/start"):
             st, _h, body, closed = raw_exchange(
                 port,
@@ -702,11 +783,10 @@ def main():
                 (st, body, closed),
             )
 
-        # 408 request timeout on stalled body (using short-timeout server)
         for route in ("/pair", "/pair/start"):
             st, _h, body, closed = raw_exchange(
                 port_to,
-                f"POST {route} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{{\"code\":".encode(),
+                f"POST {route} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{{\"proof\":".encode(),
                 timeout=4,
             )
             check(
@@ -743,7 +823,6 @@ def main():
                     (st, e),
                 )
 
-        # Deeply nested JSON (may raise RecursionError or parse as a list depending on Python version) -> 400, no crash
         deep = b"[" * 20000 + b"]" * 20000
         st, e, _ = http_req(
             port,
@@ -762,7 +841,6 @@ def main():
             (st, e),
         )
 
-        # Keep-alive survives malformed JSON on POST /pair
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             conn.request("POST", "/pair", body=b"{bad", headers={"Content-Type": "application/json"})
@@ -780,10 +858,10 @@ def main():
         finally:
             conn.close()
 
-        # ---- 10. Best-effort inline relay deviceToken mint (success + non-fatal failure) ----
+        # ---- 10. Inline relay mint + scoped /relay/device-token + full /pair/revoke (relay DELETE + view_key rotation) ----
         r_tmpdir = tempfile.mkdtemp(prefix="pulse_pair_relay_")
         fake_relay = SimpleNamespace(is_connected=lambda: True, entitlement=lambda: None, takes_alerts=False)
-        srv_r, _, _, _ = make_server(
+        srv_r, _, _, r_devices_path = make_server(
             r_tmpdir,
             master_token=master_token,
             agent_id=agent_id,
@@ -798,37 +876,145 @@ def main():
         old_relay_http = A._relay_http
         try:
             A._relay_secret = lambda: "test-relay-secret"
-            mint_reply = [(201, {"ok": True, "deviceToken": "c" * 64, "deviceTokenId": 42})]
+            mint_replies = [
+                (201, {"ok": True, "deviceToken": "c" * 64, "deviceTokenId": 42}),
+                (201, {"ok": True, "deviceToken": "d" * 64, "deviceTokenId": 43}),
+                (201, {"ok": True, "deviceToken": "e" * 64, "deviceTokenId": 44}),
+                (502, {"error": "bad gateway"}),
+            ]
+            delete_replies = {
+                "/agent/device-tokens/42": (200, {"ok": True}),
+                "/agent/device-tokens/43": (404, {"error": "not found"}),
+                "/agent/device-tokens/55": (502, {"error": "bad gateway"}),
+            }
             mint_timeouts = []
+            delete_calls = []
 
             def fake_relay_http(base, method, path, headers, body=None, timeout=10):
-                mint_timeouts.append(timeout)
-                r = mint_reply[0]
-                if isinstance(r, Exception):
-                    raise r
-                return r
+                if method == "POST":
+                    mint_timeouts.append(timeout)
+                    r = mint_replies.pop(0)
+                    if isinstance(r, Exception):
+                        raise r
+                    return r
+                if method == "DELETE":
+                    delete_calls.append((path, timeout, headers.get("Authorization")))
+                    return delete_replies.get(path, (404, {"error": "not found"}))
+                raise AssertionError(f"unexpected relay call: {method} {path}")
 
             A._relay_http = fake_relay_http
 
             st, sr1, _ = http_req(port_r, "POST", "/pair/start", body={}, headers={"X-Pulse-Token": master_token})
-            secrets_seen.append(sr1["code"])
-            st, pr1, _ = http_req(port_r, "POST", "/pair", body={"code": sr1["code"], "label": "Phone"})
+            nr1 = discover_nonce(port_r)
+            p_r1 = proof_for(sr1["code"], "127.0.0.1", port_r, nr1)
+            secrets_seen.extend([sr1["code"], p_r1])
+            st, pr1, _ = http_req(port_r, "POST", "/pair", body={"proof": p_r1, "nonce": nr1, "label": "Phone"})
             secrets_seen.extend([pr1.get("token", ""), "c" * 64])
             check(
-                "POST /pair inline relay mint 201 appends relayUrl + deviceToken",
+                "POST /pair inline relay mint 201 appends relayUrl + deviceToken and records deviceTokenId=42",
                 st == 200
                 and set(pr1.keys()) == {"ok", "version", "token", "clientId", "pcName", "agentId", "relayUrl", "deviceToken"}
                 and pr1["relayUrl"] == "https://relay.example.test"
                 and pr1["deviceToken"] == "c" * 64
-                and mint_timeouts == [A.PAIR_RELAY_MINT_TIMEOUT],
+                and mint_timeouts == [A.PAIR_RELAY_MINT_TIMEOUT]
+                and [d for d in srv_r.paired_devices.list() if d["id"] == pr1["clientId"]][0].get("relayDeviceTokenIds") == [42],
                 (st, pr1, mint_timeouts),
             )
 
-            # Relay failure (HTTP 502) is non-fatal: returns 200 without relayUrl/deviceToken
-            mint_reply[0] = (502, {"error": "bad gateway"})
+            # Scoped paired-device token calling POST /relay/device-token (accepts label or name) appends id=43
+            st_dt, dt_res, _ = http_req(
+                port_r,
+                "POST",
+                "/relay/device-token",
+                body={"label": "PhoneUpgrade"},
+                headers={"X-Pulse-Token": pr1["token"]},
+            )
+            secrets_seen.append("d" * 64)
+            check(
+                "scoped POST /relay/device-token appends deviceTokenId=43 -> [42, 43]",
+                st_dt == 200
+                and dt_res.get("deviceTokenId") == 43
+                and [d for d in srv_r.paired_devices.list() if d["id"] == pr1["clientId"]][0].get("relayDeviceTokenIds") == [42, 43],
+                (st_dt, dt_res, srv_r.paired_devices.list()),
+            )
+
+            # Master token calling POST /relay/device-token does NOT attach id=44 to any paired device
+            st_dtm, dtm_res, _ = http_req(
+                port_r,
+                "POST",
+                "/relay/device-token",
+                body={"name": "MasterMint"},
+                headers={"X-Pulse-Token": master_token},
+            )
+            secrets_seen.append("e" * 64)
+            check(
+                "master POST /relay/device-token does not attach deviceTokenId to paired device",
+                st_dtm == 200
+                and dtm_res.get("deviceTokenId") == 44
+                and [d for d in srv_r.paired_devices.list() if d["id"] == pr1["clientId"]][0].get("relayDeviceTokenIds") == [42, 43],
+                (st_dtm, dtm_res),
+            )
+
+            # POST /pair/revoke revokes both [42 (200), 43 (404)] -> relayRevoked=True, viewLinkInvalidated=False (no view_key.json created)
+            st_rvr, rvr_res, _ = http_req(
+                port_r,
+                "POST",
+                "/pair/revoke",
+                body={"id": pr1["clientId"]},
+                headers={"X-Pulse-Token": master_token},
+            )
+            check(
+                "POST /pair/revoke deletes [42, 43] (200 & 404 = revoked) and does not create view_key.json",
+                st_rvr == 200
+                and rvr_res == {
+                    "ok": True,
+                    "id": pr1["clientId"],
+                    "relayRevoked": True,
+                    "viewLinkInvalidated": False,
+                }
+                and delete_calls == [
+                    ("/agent/device-tokens/42", A.PAIR_RELAY_REVOKE_TIMEOUT, "Bearer test-relay-secret"),
+                    ("/agent/device-tokens/43", A.PAIR_RELAY_REVOKE_TIMEOUT, "Bearer test-relay-secret"),
+                ]
+                and not os.path.exists(A.VIEW_KEY_PATH),
+                (st_rvr, rvr_res, delete_calls),
+            )
+
+            # POST /pair/revoke when relay DELETE fails (502) is non-fatal (relayRevoked=False) and rotates existing view_key.json
+            old_vk = A.make_view_key(renew=False)
+            secrets_seen.append(old_vk)
+            fail_dev = srv_r.paired_devices.add("a" * 64, label="FailRelayRevoke", ip="127.0.0.1", relay_device_token_ids=[55])
+            st_rvf, rvf_res, _ = http_req(
+                port_r,
+                "POST",
+                "/pair/revoke",
+                body={"id": fail_dev["id"]},
+                headers={"X-Pulse-Token": master_token},
+            )
+            new_vk = A._view_key()
+            secrets_seen.append(new_vk or "")
+            check(
+                "POST /pair/revoke relay 502 is non-fatal and rotates existing view_key.json",
+                st_rvf == 200
+                and rvf_res == {
+                    "ok": True,
+                    "id": fail_dev["id"],
+                    "relayRevoked": False,
+                    "viewLinkInvalidated": True,
+                }
+                and new_vk is not None
+                and new_vk != old_vk,
+                (st_rvf, rvf_res, old_vk, new_vk),
+            )
+            # Clean up view_key.json before non-view-key revoke checks below
+            os.remove(A.VIEW_KEY_PATH)
+
+            # Relay mint failure (HTTP 502) is non-fatal: returns 200 without relayUrl/deviceToken
             st, sr2, _ = http_req(port_r, "POST", "/pair/start", body={}, headers={"X-Pulse-Token": master_token})
-            secrets_seen.append(sr2["code"])
-            st, pr2, _ = http_req(port_r, "POST", "/pair", body={"code": sr2["code"], "label": "Tablet"})
+            nr2 = discover_nonce(port_r)
+            p_r2 = proof_for(sr2["code"], "127.0.0.1", port_r, nr2)
+            secrets_seen.extend([sr2["code"], p_r2])
+            st, pr2, _ = http_req(port_r, "POST", "/pair", body={"proof": p_r2, "nonce": nr2, "label": "Tablet"})
             secrets_seen.append(pr2.get("token", ""))
             check(
                 "POST /pair inline relay mint failure is non-fatal (omits relayUrl/deviceToken)",
@@ -854,9 +1040,16 @@ def main():
         check("--pair CLI prints PIN and seconds remaining to stdout", rc == 0 and m is not None and int(m.group(2)) == 120, (rc, cli_out))
         if m:
             cli_pin = m.group(1)
-            secrets_seen.append(cli_pin)
-            st, cli_paired, _ = http_req(port, "POST", "/pair", body={"code": cli_pin, "label": "CLI Test"})
-            check("--pair CLI printed PIN redeems cleanly via POST /pair", st == 200 and cli_paired.get("ok") is True, (st, cli_paired))
+            cli_nonce = discover_nonce()
+            cli_proof = proof_for(cli_pin, "127.0.0.1", port, cli_nonce)
+            secrets_seen.extend([cli_pin, cli_proof])
+            st, cli_paired, _ = http_req(
+                port,
+                "POST",
+                "/pair",
+                body={"proof": cli_proof, "nonce": cli_nonce, "label": "CLI Test"},
+            )
+            check("--pair CLI printed PIN redeems cleanly via host-bound POST /pair", st == 200 and cli_paired.get("ok") is True, (st, cli_paired))
             if isinstance(cli_paired, dict) and cli_paired.get("token"):
                 secrets_seen.append(cli_paired["token"])
 
@@ -890,8 +1083,10 @@ def main():
 
         # Pair a fresh device specifically to verify live revoke via POST /pair/revoke
         st, sr_rev, _ = http_req(port, "POST", "/pair/start", body={}, headers={"X-Pulse-Token": master_token})
-        secrets_seen.append(sr_rev["code"])
-        st, pr_rev, _ = http_req(port, "POST", "/pair", body={"code": sr_rev["code"], "label": "ToRevoke"})
+        n_rev = discover_nonce()
+        p_rev = proof_for(sr_rev["code"], "127.0.0.1", port, n_rev)
+        secrets_seen.extend([sr_rev["code"], p_rev])
+        st, pr_rev, _ = http_req(port, "POST", "/pair", body={"proof": p_rev, "nonce": n_rev, "label": "ToRevoke"})
         rev_tok = pr_rev["token"]
         rev_id = pr_rev["clientId"]
         secrets_seen.append(rev_tok)
@@ -915,7 +1110,16 @@ def main():
         check("POST /pair/revoke unknown id -> 404 device not found", st == 404 and rv_miss == {"ok": False, "error": "device not found"}, (st, rv_miss))
 
         st, rv_ok, _ = http_req(port, "POST", "/pair/revoke", body={"id": rev_id}, headers={"X-Pulse-Token": master_token})
-        check("POST /pair/revoke valid id -> 200 ok:true", st == 200 and rv_ok == {"ok": True, "id": rev_id}, (st, rv_ok))
+        check(
+            "POST /pair/revoke valid id -> 200 ok:true with relayRevoked/viewLinkInvalidated flags",
+            st == 200 and rv_ok == {
+                "ok": True,
+                "id": rev_id,
+                "relayRevoked": False,
+                "viewLinkInvalidated": False,
+            },
+            (st, rv_ok),
+        )
 
         st, _, _ = http_req(port, "GET", "/snapshot", headers={"X-Pulse-Token": rev_tok})
         check("revoked token is immediately rejected with 401 on /snapshot", st == 401, st)
@@ -930,11 +1134,11 @@ def main():
         st, rv_again, _ = http_req(port, "POST", "/pair/revoke", body={"id": rev_id}, headers={"X-Pulse-Token": master_token})
         check("second POST /pair/revoke for same id -> 404", st == 404 and rv_again == {"ok": False, "error": "device not found"}, (st, rv_again))
 
-        # ---- 12. Audit log never leaks any PIN or plaintext token ----
+        # ---- 12. Audit log never leaks any PIN, proof, token, or view key ----
         log_text = open(A.LOG_PATH, "r", encoding="utf-8").read() if os.path.exists(A.LOG_PATH) else ""
         check("audit log records PAIR ok, lockout, and revoke", "AUDIT PAIR ok" in log_text and "AUDIT PAIR lockout" in log_text and "AUDIT PAIR revoke" in log_text, log_text[-400:])
         leaked = [s for s in secrets_seen if s and s in log_text]
-        check("audit log never contains any minted PIN or plaintext token", not leaked, leaked)
+        check("audit log never contains any minted PIN, proof, plaintext token, or view key", not leaked, leaked)
 
     finally:
         for s in (srv, srv_to, srv_nl, srv_v6):
@@ -944,6 +1148,7 @@ def main():
             except Exception:
                 pass
         A.LOG_PATH = old_log_path
+        A.VIEW_KEY_PATH = old_view_key_path
         for d in (tmpdir, t_tmpdir, nl_tmpdir, v6_tmpdir):
             shutil.rmtree(d, ignore_errors=True)
 

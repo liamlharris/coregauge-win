@@ -30,7 +30,9 @@ export struct DiscoveredPcRow {
     host: string,
     port: string,
     host-port: string,
+    agent-id: string,
     ready: bool,
+    duplicate-agent-id: bool,
 }
 
 component UsageRing inherits Rectangle {
@@ -458,6 +460,7 @@ export component AppWindow inherits Window {
     // --- client LAN scan & IP + PIN pairing ---
     in property <bool> lan-scanning: false;
     in property <string> lan-scan-status: "";
+    in property <bool> lan-scan-has-duplicates: false;
     in property <[DiscoveredPcRow]> discovered-pcs: [];
     in-out property <string> pin-pair-host: "";
     in-out property <string> pin-pair-port: "8770";
@@ -510,7 +513,7 @@ export component AppWindow inherits Window {
     callback start-host-pin();
     callback revoke-paired-device(id: string);
     callback scan-lan();
-    callback select-discovered-pc(host: string, port: string);
+    callback select-discovered-pc(host: string, port: string, agent-id: string, duplicate-agent-id: bool);
     callback pair-by-pin();
     callback make-view-link(renew: bool);
     callback copy-view-link();
@@ -1140,16 +1143,32 @@ export component AppWindow inherits Window {
                                                 font-size: 10px;
                                                 wrap: word-wrap;
                                             }
+                                            if root.lan-scan-has-duplicates : Rectangle {
+                                                background: root.pal-warn.with-alpha(0.14);
+                                                border-radius: 8px;
+                                                border-width: 1px;
+                                                border-color: root.pal-warn.with-alpha(0.45);
+                                                VerticalLayout {
+                                                    padding: 8px;
+                                                    Text {
+                                                        text: "Warning: Multiple IP addresses reported the same PC ID. Verify your PC's IP address on its screen before pairing.";
+                                                        color: root.pal-warn;
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
                                             for pc in root.discovered-pcs : Rectangle {
                                                 background: root.pal-card;
                                                 border-radius: 10px;
                                                 border-width: 1px;
-                                                border-color: root.pal-card-border;
+                                                border-color: pc.duplicate-agent-id ? root.pal-warn : root.pal-card-border;
                                                 TouchArea {
                                                     clicked => {
                                                         root.pin-pair-host = pc.host;
                                                         root.pin-pair-port = pc.port;
-                                                        root.select-discovered-pc(pc.host, pc.port);
+                                                        root.select-discovered-pc(pc.host, pc.port, pc.agent-id, pc.duplicate-agent-id);
                                                     }
                                                 }
                                                 HorizontalLayout {
@@ -1172,6 +1191,26 @@ export component AppWindow inherits Window {
                                                             color: root.pal-text-2;
                                                             font-size: 10px;
                                                             overflow: elide;
+                                                        }
+                                                    }
+                                                    if pc.duplicate-agent-id : VerticalLayout {
+                                                        alignment: center;
+                                                        Rectangle {
+                                                            height: 22px;
+                                                            border-radius: 11px;
+                                                            background: root.pal-warn.with-alpha(0.16);
+                                                            HorizontalLayout {
+                                                                padding-left: 8px;
+                                                                padding-right: 8px;
+                                                                alignment: center;
+                                                                Text {
+                                                                    text: "Duplicate ID";
+                                                                    color: root.pal-warn;
+                                                                    font-size: 10px;
+                                                                    font-weight: 700;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                     if pc.ready : VerticalLayout {
@@ -1345,7 +1384,7 @@ export component AppWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 12px;
                                             alignment: center;
-                                            if root.pair-code != "" : Rectangle {
+                                            if root.pair-uri != "" : Rectangle {
                                                 width: 144px;
                                                 height: 144px;
                                                 border-radius: 10px;
@@ -1394,10 +1433,10 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        if root.pair-code != "" : HorizontalLayout {
+                                        if root.pair-uri != "" : HorizontalLayout {
                                             spacing: 8px;
                                             Text {
-                                                text: "QR match: " + root.pair-code;
+                                                text: root.pair-code != "" ? "QR code: " + root.pair-code : "QR link (no active PIN)";
                                                 color: root.pal-text-2;
                                                 font-size: 11px;
                                                 font-weight: 700;

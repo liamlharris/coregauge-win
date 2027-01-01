@@ -33,6 +33,8 @@ pub struct DiscoveredRow {
     /// True when the host currently has an active 4-digit pairing PIN.
     pub ready: bool,
     pub expires_in: u32,
+    /// True when another discovered endpoint reported the same non-empty `agent_id`.
+    pub duplicate_agent_id: bool,
 }
 
 impl DiscoveredRow {
@@ -48,6 +50,7 @@ impl DiscoveredRow {
             agent_id: d.agent_id,
             ready: d.pairing,
             expires_in: d.expires_in,
+            duplicate_agent_id: false,
         }
     }
 }
@@ -75,18 +78,23 @@ pub fn slash24_hosts(local_ip: &str) -> Vec<String> {
     hosts
 }
 
-/// Deduplicate discovered rows by `agent_id` (falling back to `host_port` when
-/// an older agent omits `agent_id`), keeping the best/most-ready entry per PC,
-/// and return them in deterministic UI order: ready-to-pair first, then by
-/// `pc_name` (case-insensitive), then by `host_port`.
+fn normalized_endpoint_key(host: &str, port: u16) -> (String, u16) {
+    let norm = api::normalize_pair_ip(host);
+    let trimmed = norm.strip_suffix('.').unwrap_or(&norm);
+    (trimmed.to_string(), port)
+}
+
+/// Deduplicate discovered rows strictly by normalized `(host, port)` — never
+/// collapsing distinct IPs that share an unauthenticated `agent_id`. Rows
+/// sharing a non-empty `agent_id` across distinct endpoints are kept and
+/// flagged with `duplicate_agent_id = true`.
+///
+/// Returned in deterministic UI order: ready-to-pair first, then by `pc_name`
+/// (case-insensitive), then by `host_port`.
 pub fn dedupe_rows(rows: Vec<DiscoveredRow>) -> Vec<DiscoveredRow> {
-    let mut by_key: HashMap<String, DiscoveredRow> = HashMap::with_capacity(rows.len());
+    let mut by_key: HashMap<(String, u16), DiscoveredRow> = HashMap::with_capacity(rows.len());
     for row in rows {
-        let key = if row.agent_id.is_empty() {
-            format!("addr:{}", row.host_port.to_ascii_lowercase())
-        } else {
-            format!("id:{}", row.agent_id)
-        };
+        let key = normalized_endpoint_key(&row.host, row.port);
         match by_key.get_mut(&key) {
             Some(existing) => {
                 if is_better_duplicate(&row, existing) {
@@ -99,6 +107,17 @@ pub fn dedupe_rows(rows: Vec<DiscoveredRow>) -> Vec<DiscoveredRow> {
         }
     }
     let mut out: Vec<DiscoveredRow> = by_key.into_values().collect();
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for row in &out {
+        let aid = row.agent_id.trim();
+        if !aid.is_empty() {
+            *id_counts.entry(aid.to_string()).or_insert(0) += 1;
+        }
+    }
+    for row in &mut out {
+        let aid = row.agent_id.trim();
+        row.duplicate_agent_id = !aid.is_empty() && id_counts.get(aid).copied().unwrap_or(0) > 1;
+    }
     out.sort_by(|a, b| {
         b.ready
             .cmp(&a.ready)
@@ -112,8 +131,9 @@ pub fn dedupe_rows(rows: Vec<DiscoveredRow>) -> Vec<DiscoveredRow> {
     out
 }
 
-/// Deterministic tie-breaker when two addresses report the same `agent_id`:
-/// prefer active pairing (`ready`), then longer `expires_in`, then lower `host_port`.
+/// Deterministic tie-breaker when the exact same normalized `(host, port)`
+/// appears more than once: prefer active pairing (`ready`), then longer
+/// `expires_in`, then lower `host_port`.
 fn is_better_duplicate(candidate: &DiscoveredRow, existing: &DiscoveredRow) -> bool {
     let cand_rank = (candidate.ready, candidate.expires_in);
     let cur_rank = (existing.ready, existing.expires_in);
@@ -212,6 +232,7 @@ mod tests {
             agent_id: agent_id.into(),
             pairing,
             expires_in,
+            pair_nonce: pairing.then(|| "0123456789abcdef0123456789abcdef".into()),
         }
     }
 
@@ -272,9 +293,9 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_merges_by_agent_id_prefers_ready_and_keeps_distinct_empty_ids() {
+    fn dedupe_strictly_by_normalized_host_port_and_flags_duplicate_agent_ids() {
         let rows = vec![
-            // Same agentId: idle first, ready second -> ready must win.
+            // Same agentId on two distinct IPs: BOTH rows must stay and be flagged!
             DiscoveredRow::from_discover(
                 "192.168.1.10",
                 8770,
@@ -285,30 +306,31 @@ mod tests {
                 8770,
                 make_discover("Gaming Rig", "aid-1", true, 95),
             ),
-            // Same agentId, both ready: longer expires_in wins.
+            // Exact same normalized (host, port) (IPv4 + IPv4-mapped IPv6): MUST collapse,
+            // keeping the ready / longer-expiry entry and NOT flagging duplicate_agent_id.
             DiscoveredRow::from_discover(
                 "192.168.1.20",
                 8770,
                 make_discover("Alpha Box", "aid-2", true, 40),
             ),
             DiscoveredRow::from_discover(
-                "192.168.1.21",
+                "::ffff:192.168.1.20",
                 8770,
                 make_discover("Alpha Box", "aid-2", true, 110),
             ),
-            // Same agentId, equal rank: deterministic tie-break picks lower host_port.
+            // Same IPv6 endpoint with and without zone/uppercase collapses to one row.
             DiscoveredRow::from_discover(
-                "192.168.1.50",
+                "[FE80::1%en0]",
                 8770,
-                make_discover("Idle Server", "aid-3", false, 0),
+                make_discover("Mac Mini", "aid-3", false, 0),
             ),
             DiscoveredRow::from_discover(
-                "192.168.1.12",
+                "fe80::1",
                 8770,
-                make_discover("Idle Server", "aid-3", false, 0),
+                make_discover("Mac Mini", "aid-3", false, 0),
             ),
-            // Legacy hosts without agentId: distinct host:port entries stay separate,
-            // exact same host:port collapses.
+            // Legacy hosts without agentId: distinct host:port entries stay separate
+            // and are NOT flagged as duplicate_agent_id; identical host:port collapses.
             DiscoveredRow::from_discover(
                 "192.168.1.60",
                 8770,
@@ -327,29 +349,36 @@ mod tests {
         ];
 
         let out = dedupe_rows(rows);
-        assert_eq!(out.len(), 5);
+        assert_eq!(out.len(), 6);
 
         // Ready PCs come first, sorted alphabetically by pc_name (case-insensitive)
         assert_eq!(out[0].pc_name, "Alpha Box");
-        assert_eq!(out[0].host_port, "192.168.1.21:8770");
-        assert!(out[0].ready);
         assert_eq!(out[0].expires_in, 110);
+        assert!(out[0].ready);
+        assert!(!out[0].duplicate_agent_id);
 
         assert_eq!(out[1].pc_name, "Gaming Rig");
         assert_eq!(out[1].host_port, "192.168.1.11:8770");
         assert!(out[1].ready);
-        assert_eq!(out[1].expires_in, 95);
+        assert!(out[1].duplicate_agent_id);
 
         // Non-ready PCs follow alphabetically
-        assert_eq!(out[2].pc_name, "Idle Server");
-        assert_eq!(out[2].host_port, "192.168.1.12:8770");
+        assert_eq!(out[2].pc_name, "Gaming Rig");
+        assert_eq!(out[2].host_port, "192.168.1.10:8770");
         assert!(!out[2].ready);
+        assert!(out[2].duplicate_agent_id);
 
-        assert_eq!(out[3].pc_name, "Old PC A");
-        assert_eq!(out[3].host_port, "192.168.1.60:8770");
+        assert_eq!(out[3].pc_name, "Mac Mini");
+        assert_eq!(out[3].host_port, "[fe80::1]:8770");
+        assert!(!out[3].duplicate_agent_id);
 
-        assert_eq!(out[4].pc_name, "Old PC B");
-        assert_eq!(out[4].host_port, "192.168.1.61:8770");
+        assert_eq!(out[4].pc_name, "Old PC A");
+        assert_eq!(out[4].host_port, "192.168.1.60:8770");
+        assert!(!out[4].duplicate_agent_id);
+
+        assert_eq!(out[5].pc_name, "Old PC B");
+        assert_eq!(out[5].host_port, "192.168.1.61:8770");
+        assert!(!out[5].duplicate_agent_id);
     }
 
     #[test]
@@ -394,14 +423,20 @@ mod tests {
         );
         assert_eq!(seen.lock().unwrap().len(), hosts.len());
 
-        // Deduplicated and ordered: ready Workstation first, then Media PC.
-        assert_eq!(rows.len(), 2);
+        // Distinct IPs sharing aid-ws are both kept and flagged duplicate_agent_id.
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].pc_name, "Workstation");
         assert_eq!(rows[0].host_port, "192.168.1.19:8770");
         assert!(rows[0].ready);
+        assert!(rows[0].duplicate_agent_id);
         assert_eq!(rows[1].pc_name, "Media PC");
         assert_eq!(rows[1].host_port, "192.168.1.33:8770");
         assert!(!rows[1].ready);
+        assert!(!rows[1].duplicate_agent_id);
+        assert_eq!(rows[2].pc_name, "Workstation");
+        assert_eq!(rows[2].host_port, "192.168.1.5:8770");
+        assert!(!rows[2].ready);
+        assert!(rows[2].duplicate_agent_id);
     }
 
     #[test]
