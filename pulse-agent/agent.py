@@ -649,7 +649,9 @@ def log(msg: str) -> None:
 _config_lock = threading.Lock()
 
 
-def load_config(path: str = CONFIG_PATH) -> dict:
+def load_config(path: str = None) -> dict:
+    if path is None:
+        path = CONFIG_PATH
     with _config_lock:
         return _load_config(path)
 
@@ -2788,9 +2790,20 @@ class Handler(BaseHTTPRequestHandler):
         # trailing whitespace so a sloppily formatted client still auths.
         # (Stripping cannot weaken the check — a forgery would still need the
         # exact token bytes in the middle.)
-        sent = (self.headers.get("X-Pulse-Token") or "").strip().encode("utf-8", "surrogateescape")
+        raw = (self.headers.get("X-Pulse-Token") or "").strip()
+        sent = raw.encode("utf-8", "surrogatepass")
         expected = str(self.server.config["token"]).encode("utf-8")
-        return hmac.compare_digest(sent, expected)
+        if hmac.compare_digest(sent, expected):
+            return True
+        paired = getattr(self.server, "paired_devices", None)
+        if paired is not None and raw:
+            via_relay = bool(self._hdr_all(_VIA_RELAY_HDR))
+            ip = None if via_relay else self._client_ip()
+            if ip == "?":
+                ip = None
+            if paired.match(raw, ip=ip) is not None:
+                return True
+        return False
 
     def _view_authorized(self) -> bool:
         """True for the browser page's key. It only ever opens the two routes
@@ -2825,11 +2838,32 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         return self._send(401, {"error": "unauthorized"})
 
-    def _read_json(self):
-        """Consume and parse the request body. Returns a dict, or None when the
-        body was oversized — in that case a 413 has already been sent and the
-        connection must be closed (caller should just return). Raises
-        MalformedBody when the body is not parseable JSON (caller: 400)."""
+    def _send_err(self, code: int, msg: str, pair: bool = False) -> None:
+        if pair:
+            return self._send(code, {"ok": False, "error": msg})
+        return self._send(code, {"error": msg})
+
+    def _agent_id(self) -> str:
+        aid = getattr(self.server, "agent_id", None)
+        if isinstance(aid, str) and aid:
+            return aid
+        rec = getattr(self.server, "history", None)
+        if rec is not None and isinstance(getattr(rec, "agent_id", None), str) and rec.agent_id:
+            return rec.agent_id
+        relay = getattr(self.server, "relay", None)
+        if relay is not None and isinstance(getattr(relay, "agent_id", None), str) and relay.agent_id:
+            return relay.agent_id
+        return _load_agent_id()
+
+    _BODY_ABORTED = object()
+
+    def _read_json(self, pair_error: bool = False):
+        """Consume and parse the request body. Returns the parsed JSON value,
+        or _BODY_ABORTED when the body was oversized/timed out — in that case a
+        413/408 has already been sent and the connection must be closed (caller
+        should just return). Uses a distinct sentinel rather than None so JSON
+        `null` is rejected as non-object (400) instead of silently hanging.
+        Raises MalformedBody when the body is not parseable JSON (caller: 400)."""
         # Raises MalformedContentLength on unparseable or ambiguous (duplicate
         # headers, different values) framing — caller: 400 + close.
         length = self._content_length()
@@ -2837,8 +2871,8 @@ class Handler(BaseHTTPRequestHandler):
             # Drain is unsafe (unbounded); close instead so keep-alive can't be
             # desynced by leftover body bytes.
             self.close_connection = True
-            self._send(413, {"error": "body too large"})
-            return None
+            self._send_err(413, "body too large", pair_error)
+            return self._BODY_ABORTED
         try:
             raw = self.rfile.read(length)
         except OSError:  # socket.timeout/TimeoutError: stalled or truncated body
@@ -2847,10 +2881,10 @@ class Handler(BaseHTTPRequestHandler):
             # uncaught exception (stderr is a null device under pythonw).
             self.close_connection = True
             try:
-                self._send(408, {"error": "request timeout"})
+                self._send_err(408, "request timeout", pair_error)
             except OSError:
                 pass
-            return None
+            return self._BODY_ABORTED
         try:
             return json.loads(raw or b"{}")
         except (ValueError, RecursionError):
@@ -2872,19 +2906,22 @@ class Handler(BaseHTTPRequestHandler):
         # supported, and a GET never reads a body — announce one and the
         # connection must close, or leftover bytes desync the keep-alive
         # stream (self-smuggling class).
+        path, _, query = self.path.partition("?")
+        is_pair = (path == "/pair/discover")
         if self._te_unsafe():
             self.close_connection = True
-            return self._send(400, {"error": "transfer-encoding not supported"})
+            return self._send_err(400, "transfer-encoding not supported", is_pair)
         try:
             length = self._content_length()
         except MalformedContentLength:
             # Unparseable/ambiguous framing: uniform 400 + close (same family
             # as the POST path), never a normal route answer.
             self.close_connection = True
-            return self._send(400, {"error": "invalid content-length"})
+            return self._send_err(400, "invalid content-length", is_pair)
         if length > 0:
             self.close_connection = True
-        path, _, query = self.path.partition("?")
+        if path == "/pair/discover":
+            return self._pair_discover()
         if path == "/health":
             payload = {
                 "ok": True, "version": 1,
@@ -2996,6 +3033,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        is_pair = path in ("/pair", "/pair/start")
         # Unsafe request framing FIRST, before auth: a chunked (or otherwise
         # unknown) body left unread would desync the keep-alive connection —
         # the classic request-smuggling vector. Refuse uniformly (no route
@@ -3003,7 +3041,9 @@ class Handler(BaseHTTPRequestHandler):
         # _te_unsafe() inspects EVERY TE header (duplicates/comma-joined).
         if self._te_unsafe():
             self.close_connection = True
-            return self._send(400, {"error": "transfer-encoding not supported"})
+            return self._send_err(400, "transfer-encoding not supported", is_pair)
+        if is_pair:
+            return self._handle_pair_post(path)
         if not self._authorized():
             return self._reject_unauthorized()
         # An authenticated control request means a client is active: keep
@@ -3020,7 +3060,7 @@ class Handler(BaseHTTPRequestHandler):
             # Uniform bad-input answer BEFORE routing (no route info leaks,
             # matches PROTOCOL.md). Body was consumed -> keep-alive stays valid.
             return self._send(400, {"error": "malformed JSON"})
-        if body is None:  # oversized body: 413 already sent, connection closing
+        if body is self._BODY_ABORTED:  # oversized/stalled: 413/408 already sent, connection closing
             return
         if not isinstance(body, dict):
             return self._send(400, {"error": "body must be a JSON object"})
@@ -3034,6 +3074,108 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/view-link":
             return self._view_link(body)
         return self._send(404, {"error": "not found"})
+
+    def _pair_discover(self):
+        """GET /pair/discover (unauthenticated, LAN-only, no note_activity).
+        Never exposes the active pairing code."""
+        if self._hdr_all(_VIA_RELAY_HDR):
+            return self._send(403, {"ok": False, "error": "pairing is LAN-only"})
+        sam = getattr(self.server, "sampler", None)
+        pc_name = sam._pc_name if sam is not None else socket.gethostname()
+        session = getattr(self.server, "pairing_session", None)
+        if session is not None:
+            pairing, expires_in = session.status()
+        else:
+            pairing, expires_in = False, 0
+        return self._send(200, {
+            "ok": True,
+            "version": 1,
+            "pcName": pc_name,
+            "agentId": self._agent_id(),
+            "pairing": bool(pairing),
+            "expiresIn": int(expires_in),
+        })
+
+    def _handle_pair_post(self, path: str):
+        """POST /pair and POST /pair/start: framing + JSON first, then relay
+        403 guard. All /pair* errors carry ok:false and error."""
+        try:
+            body = self._read_json(pair_error=True)
+        except MalformedContentLength:
+            self.close_connection = True
+            return self._send(400, {"ok": False, "error": "invalid content-length"})
+        except MalformedBody:
+            return self._send(400, {"ok": False, "error": "malformed JSON"})
+        if body is self._BODY_ABORTED:  # 413 or 408 already sent, connection closing
+            return
+        if not isinstance(body, dict):
+            return self._send(400, {"ok": False, "error": "body must be a JSON object"})
+        if self._hdr_all(_VIA_RELAY_HDR):
+            return self._send(403, {"ok": False, "error": "pairing is LAN-only"})
+        if path == "/pair/start":
+            return self._pair_start()
+        return self._pair_redeem(body)
+
+    def _pair_start(self):
+        """POST /pair/start: loopback-only, authenticated via X-Pulse-Token."""
+        ip = self._client_ip()
+        if not _is_loopback_ip(ip):
+            log(f"AUDIT 403 non-loopback POST /pair/start from {ip}")
+            return self._send(403, {"ok": False, "error": "loopback only"})
+        if not self._authorized():
+            log(f"AUDIT 401 unauthorized POST /pair/start from {ip}")
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        session = getattr(self.server, "pairing_session", None)
+        if session is None:
+            return self._send(503, {"ok": False, "error": "pairing unavailable"})
+        code, expires_in = session.start()
+        log(f"AUDIT PAIR session started ({expires_in}s) from {ip}")
+        return self._send(200, {"ok": True, "code": code, "expiresIn": expires_in})
+
+    def _pair_redeem(self, body: dict):
+        """POST /pair (unauthenticated, LAN-only): verify one-shot 4-digit PIN
+        and mint a 64-hex scoped token."""
+        code = _normalize_pair_code(body.get("code"))
+        label = _normalize_pair_label(body.get("label"))
+        if code is None or label is None:
+            return self._send(400, {"ok": False, "error": "invalid pairing code format"})
+        session = getattr(self.server, "pairing_session", None)
+        paired = getattr(self.server, "paired_devices", None)
+        if session is None or paired is None:
+            return self._send(503, {"ok": False, "error": "pairing unavailable"})
+        ip = self._client_ip()
+        status, res = session.redeem(code, client_ip=ip)
+        if status != 200:
+            return self._send(status, res)
+        token = secrets.token_hex(32)
+        client_id = str(uuid.uuid4())
+        paired.add(token, label=label, ip="" if ip == "?" else ip, device_id=client_id)
+        log(f"AUDIT PAIR ok clientId={client_id} label={label!r} from {ip}")
+        sam = getattr(self.server, "sampler", None)
+        pc_name = sam._pc_name if sam is not None else socket.gethostname()
+        resp = {
+            "ok": True,
+            "version": 1,
+            "token": token,
+            "clientId": client_id,
+            "pcName": pc_name,
+            "agentId": self._agent_id(),
+        }
+        # Best-effort inline relay deviceToken mint (~3 s timeout, non-fatal).
+        cfg = self.server.config
+        relay = getattr(self.server, "relay", None)
+        if cfg.get("relayEnabled") and relay is not None:
+            m_status, m_res = _mint_relay_device_token(
+                cfg, relay, label, timeout=PAIR_RELAY_MINT_TIMEOUT,
+                agent_id=self._agent_id(),
+            )
+            if m_status == 200 and m_res.get("relayUrl") and m_res.get("deviceToken"):
+                resp["relayUrl"] = m_res["relayUrl"]
+                resp["deviceToken"] = m_res["deviceToken"]
+                log(f"AUDIT relay device token minted id={m_res.get('deviceTokenId')} label={label!r} from {ip}")
+            elif m_status != 409:
+                log(f"pair: inline relay deviceToken mint failed ({m_res.get('error', m_status)}); continuing LAN-only")
+        return self._send(200, resp)
 
     def _view_link(self, body: dict):
         """POST /view-link — the key for the browser page's link (PROTOCOL.md
@@ -3060,30 +3202,18 @@ class Handler(BaseHTTPRequestHandler):
         headers can't set it (only _RELAY_HDRS are forwarded)."""
         if self._hdr_all(_VIA_RELAY_HDR):
             return self._send(403, {"error": "relay pairing is LAN-only"})
-        cfg = self.server.config
-        relay = getattr(self.server, "relay", None)
-        if not cfg.get("relayEnabled") or relay is None:
-            return self._send(409, {"error": "relay is disabled"})
-        secret = _relay_secret()
-        if secret is None:
-            return self._send(409, {"error": "relay not registered yet"})
         name = body.get("name")
         label = "".join(ch for ch in name if ch.isprintable()).strip()[:64] \
             if isinstance(name, str) else ""
         label = label or "Phone"
-        try:
-            code, j = _relay_http(cfg["relayUrl"], "POST", "/agent/device-tokens",
-                                  {"X-Agent-Id": relay.agent_id, "Authorization": f"Bearer {secret}"},
-                                  {"label": label})
-        except (OSError, ValueError):
-            return self._send(503, {"error": "relay unreachable"})
-        tok = j.get("deviceToken") if isinstance(j, dict) else None
-        if code != 201 or not isinstance(tok, str) or not tok:
-            return self._send(502, {"error": f"relay refused the pairing token (HTTP {code})"})
-        tid = j.get("deviceTokenId")
-        log(f"AUDIT relay device token minted id={tid} label={label!r} from {self._client_ip()}")
-        return self._send(200, {"relayUrl": cfg["relayUrl"], "agentId": relay.agent_id,
-                                "deviceToken": tok, "deviceTokenId": tid})
+        status, res = _mint_relay_device_token(
+            self.server.config, getattr(self.server, "relay", None), label,
+            agent_id=self._agent_id(),
+        )
+        if status != 200:
+            return self._send(status, res)
+        log(f"AUDIT relay device token minted id={res.get('deviceTokenId')} label={label!r} from {self._client_ip()}")
+        return self._send(200, res)
 
     def _kill(self, body: dict):
         cfg = self.server.config
@@ -3571,13 +3701,13 @@ def _relay_secret():
         return None
 
 
-def _relay_http(base, method, path, headers, body=None):
+def _relay_http(base, method, path, headers, body=None, timeout=10):
     """-> (status, parsed JSON dict). Never raises on HTTP status; raises OSError on network."""
     req = urllib.request.Request(
         base + path, method=method, data=None if body is None else json.dumps(body).encode(),
         headers={"Content-Type": "application/json", **headers})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             code, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         code, raw = e.code, e.read()
@@ -3587,6 +3717,46 @@ def _relay_http(base, method, path, headers, body=None):
         return code, json.loads(raw or b"{}")
     except ValueError:
         return code, {}
+
+
+def _mint_relay_device_token(cfg: dict, relay, label: str, *, timeout=None, agent_id: str = None):
+    """Mint a relay deviceToken via POST /agent/device-tokens.
+
+    Shared by POST /relay/device-token and best-effort inline minting in
+    POST /pair. Returns (http_status, payload_dict):
+      - 200: {"relayUrl", "agentId", "deviceToken", "deviceTokenId"}
+      - 409: relay disabled or not registered yet
+      - 502: relay refused mint or malformed response
+      - 503: network/timeout error talking to relay
+    """
+    if not cfg.get("relayEnabled") or relay is None:
+        return 409, {"error": "relay is disabled"}
+    secret = _relay_secret()
+    if secret is None:
+        return 409, {"error": "relay not registered yet"}
+    relay_url = cfg.get("relayUrl")
+    if not isinstance(relay_url, str) or not relay_url:
+        return 409, {"error": "relay is disabled"}
+    aid = getattr(relay, "agent_id", None) or agent_id
+    if not isinstance(aid, str) or not aid:
+        return 409, {"error": "relay not registered yet"}
+    headers = {"X-Agent-Id": aid, "Authorization": f"Bearer {secret}"}
+    try:
+        if timeout is None:
+            code, j = _relay_http(relay_url, "POST", "/agent/device-tokens", headers, {"label": label})
+        else:
+            code, j = _relay_http(relay_url, "POST", "/agent/device-tokens", headers, {"label": label}, timeout=timeout)
+    except (OSError, ValueError):
+        return 503, {"error": "relay unreachable"}
+    tok = j.get("deviceToken") if isinstance(j, dict) else None
+    if code != 201 or not isinstance(tok, str) or not tok:
+        return 502, {"error": f"relay refused the pairing token (HTTP {code})"}
+    return 200, {
+        "relayUrl": relay_url,
+        "agentId": aid,
+        "deviceToken": tok,
+        "deviceTokenId": j.get("deviceTokenId"),
+    }
 
 
 def _relay_register(base, agent_id, token):
@@ -3922,6 +4092,418 @@ def relay_revoke(config, tid):
         return 1
     print(f"Device token {tid} revoked.")
     return 0
+
+
+# ---- LAN PIN pairing store (paired_devices.json) ----------------------------
+# Scoped per-client tokens minted by POST /pair. Only SHA-256 digests are ever
+# stored on disk; plaintext tokens exist only in the one-shot POST /pair reply.
+PAIRED_DEVICES_PATH = os.path.join(HERE, "paired_devices.json")  # 0600, git-ignored
+PAIRED_DEVICES_SCHEMA = 1
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _hash_token(token: str) -> str:
+    """Lowercase 64-hex SHA-256 digest of a token string."""
+    return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class PairedDevices:
+    """Thread-safe store for paired LAN client tokens (SHA-256 only).
+
+    Schema on disk:
+      {"version": 1, "devices": [{id, label, tokenSha256, createdAt, lastUsedAt, ip}]}
+
+    Writes are atomic (temp file + os.replace, 0600). An existing file that
+    cannot be read or parsed is left completely untouched so a hand-recoverable
+    file is never clobbered. lastUsedAt updates from match() are flushed to
+    disk at most once every flush_interval seconds (default 60 s) so 1 Hz
+    polling does not hammer the disk.
+    """
+
+    def __init__(self, path: str = None, clock=time.monotonic, wall=time.time,
+                 flush_interval: float = 60.0):
+        self.path = PAIRED_DEVICES_PATH if path is None else path
+        self._clock = clock
+        self._wall = wall
+        self._flush_interval = float(flush_interval)
+        self._lock = threading.Lock()
+        self._devices = []
+        self._unreadable = False
+        self._unreadable_warned = False
+        self._last_flush = None
+        self._dirty = False
+        self._load()
+
+    @staticmethod
+    def _public(entry: dict) -> dict:
+        return {
+            "id": entry["id"],
+            "label": entry["label"],
+            "createdAt": entry["createdAt"],
+            "lastUsedAt": entry["lastUsedAt"],
+            "ip": entry["ip"],
+        }
+
+    def _load(self) -> None:
+        if not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise TypeError("root must be a JSON object")
+            ver = data.get("version")
+            if isinstance(ver, bool) or ver != PAIRED_DEVICES_SCHEMA:
+                raise ValueError(f"unsupported version {ver!r}")
+            raw_devices = data.get("devices")
+            if not isinstance(raw_devices, list):
+                raise TypeError("devices must be a list")
+            loaded = []
+            for item in raw_devices:
+                if not isinstance(item, dict):
+                    raise TypeError("device entry must be an object")
+                did = item.get("id")
+                digest = item.get("tokenSha256")
+                if not isinstance(did, str) or not did:
+                    raise ValueError("device id must be a non-empty string")
+                if not isinstance(digest, str) or not _HEX64_RE.match(digest):
+                    raise ValueError("tokenSha256 must be 64 hex characters")
+                rec = {"id": did, "tokenSha256": digest.lower()}
+                for field in ("label", "createdAt", "lastUsedAt", "ip"):
+                    val = item.get(field, "")
+                    if val is None:
+                        val = ""
+                    if not isinstance(val, str):
+                        raise TypeError(f"{field} must be a string")
+                    rec[field] = val
+                loaded.append(rec)
+            self._devices = loaded
+        except (OSError, ValueError, TypeError) as e:
+            self._devices = []
+            self._unreadable = True
+            log(f"paired_devices.json unreadable ({e}); running with empty list, file left intact")
+
+    def _save_locked(self) -> bool:
+        if self._unreadable:
+            if not self._unreadable_warned:
+                self._unreadable_warned = True
+                log("paired_devices.json was unreadable at load; skipping save to leave file untouched")
+            return False
+        payload = {"version": PAIRED_DEVICES_SCHEMA, "devices": self._devices}
+        parent = os.path.dirname(os.path.abspath(self.path))
+        tmp = self.path + ".tmp"
+        try:
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.path)
+            return True
+        except OSError as e:
+            log(f"could not save paired_devices.json ({e})")
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            return False
+
+    def add(self, token: str, label: str = "Paired Device", ip: str = "",
+            device_id: str = None) -> dict:
+        """Store SHA-256(token) for a paired device and persist atomically.
+        Never stores or logs the plaintext token. Returns a copy of the stored
+        record (with tokenSha256, never plaintext)."""
+        if not isinstance(token, str) or not token:
+            raise ValueError("token must be a non-empty string")
+        digest = _hash_token(token)
+        did = device_id if (isinstance(device_id, str) and device_id) else str(uuid.uuid4())
+        now_iso = _rfc3339(self._wall())
+        entry = {
+            "id": did,
+            "label": "Paired Device" if label is None else str(label),
+            "tokenSha256": digest,
+            "createdAt": now_iso,
+            "lastUsedAt": now_iso,
+            "ip": "" if ip is None else str(ip),
+        }
+        with self._lock:
+            self._devices = [d for d in self._devices if d["id"] != did]
+            self._devices.append(entry)
+            self._save_locked()
+            self._last_flush = self._clock()
+            self._dirty = False
+        return dict(entry)
+
+    def remove(self, device_id: str) -> bool:
+        """Remove a paired device by id and persist immediately."""
+        if not isinstance(device_id, str) or not device_id:
+            return False
+        with self._lock:
+            before = len(self._devices)
+            self._devices = [d for d in self._devices if d["id"] != device_id]
+            if len(self._devices) == before:
+                return False
+            self._save_locked()
+            self._last_flush = self._clock()
+            self._dirty = False
+            return True
+
+    def revoke(self, device_id: str) -> bool:
+        """Revoke a paired device by id (alias for remove)."""
+        return self.remove(device_id)
+
+    def list(self) -> list:
+        """Public metadata for all paired devices (copies, no token hashes)."""
+        with self._lock:
+            return [self._public(d) for d in self._devices]
+
+    def match(self, token: str, ip: str = None):
+        """Constant-time SHA-256 match against all paired devices.
+
+        Returns the matched device's public dict on success, or None. Updates
+        lastUsedAt in memory on every hit and flushes to disk at most once
+        every flush_interval seconds (default 60 s)."""
+        if not isinstance(token, str) or not token:
+            return None
+        digest = _hash_token(token).encode("ascii")
+        with self._lock:
+            matched = None
+            for d in self._devices:
+                if hmac.compare_digest(digest, d["tokenSha256"].encode("ascii")):
+                    matched = d
+            if matched is None:
+                return None
+            matched["lastUsedAt"] = _rfc3339(self._wall())
+            if isinstance(ip, str) and ip:
+                matched["ip"] = ip
+            now_mono = self._clock()
+            if (self._last_flush is None
+                    or (now_mono - self._last_flush) >= self._flush_interval):
+                self._save_locked()
+                self._last_flush = now_mono
+                self._dirty = False
+            else:
+                self._dirty = True
+            return self._public(matched)
+
+    def flush(self) -> bool:
+        """Persist pending lastUsedAt updates if any."""
+        with self._lock:
+            if not self._dirty:
+                return False
+            ok = self._save_locked()
+            self._last_flush = self._clock()
+            self._dirty = False
+            return ok
+
+
+# ---- LAN PIN pairing session (120 s one-shot 4-digit PIN) -------------------
+PAIR_PIN_TTL = 120
+PAIR_MAX_FAILED = 5
+PAIR_COOLDOWN_SECONDS = 60
+PAIR_RELAY_MINT_TIMEOUT = 3.0
+_PAIR_CODE_RE = re.compile(r"^[0-9]{4}$", re.ASCII)
+_LOOPBACK_IPS = frozenset(("127.0.0.1", "::1", "::ffff:127.0.0.1"))
+
+
+def lan_pair(config) -> int:
+    """--pair: call loopback POST /pair/start with the master token from config
+    and print the 4-digit PIN and seconds remaining to stdout only (never logged)."""
+    token = config.get("token")
+    if not isinstance(token, str) or not token.strip():
+        print(f"No token in {CONFIG_PATH}: start the agent first.")
+        return 1
+    bind_host = str(config.get("bindHost", "0.0.0.0")).strip()
+    host = "[::1]" if bind_host in ("::1", "::") else "127.0.0.1"
+    url = f"http://{host}:{int(config['port'])}/pair/start"
+    req = urllib.request.Request(
+        url,
+        data=b"{}",
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Pulse-Token": token.strip(),
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except (OSError, http.client.HTTPException) as e:
+        print(f"Could not reach the local agent at {url} ({e}). Is the agent running?")
+        return 1
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        data = {}
+    if status != 200 or not isinstance(data, dict) or not data.get("ok"):
+        err = data.get("error") if isinstance(data, dict) else None
+        detail = f": {err}" if err else ""
+        print(f"Agent refused pairing start (HTTP {status}{detail}).")
+        return 1
+    code = data.get("code")
+    expires_in = data.get("expiresIn")
+    if (not isinstance(code, str) or not code
+            or not isinstance(expires_in, int) or isinstance(expires_in, bool)):
+        print("Agent returned an unexpected response to /pair/start.")
+        return 1
+    print(f"Pairing code: {code} (expires in {expires_in}s)")
+    return 0
+
+
+def _is_loopback_ip(ip: str) -> bool:
+    return isinstance(ip, str) and ip.lower() in _LOOPBACK_IPS
+
+
+def _normalize_pair_code(raw):
+    """Strip whitespace and hyphens, then require exactly 4 ASCII digits.
+    Returns the normalized 4-digit string, or None if invalid."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = "".join(ch for ch in raw if not ch.isspace() and ch != "-")
+    if not _PAIR_CODE_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def _normalize_pair_label(raw):
+    """Validate and normalize an optional pairing label.
+    None (omitted or JSON null) -> 'Paired Device'. Non-str -> None (invalid).
+    Strings have control chars (< 0x20, 0x7f) stripped, trimmed, clamped to 64
+    chars, defaulting to 'Paired Device' if empty."""
+    if raw is None:
+        return "Paired Device"
+    if not isinstance(raw, str):
+        return None
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+    return cleaned[:64].strip() or "Paired Device"
+
+
+class PairingSession:
+    """Thread-safe state machine for the 120 s one-shot 4-digit LAN pairing PIN.
+
+    Uses an injectable monotonic clock (default time.monotonic) for deterministic
+    unit tests. Never logs the active or submitted PIN code.
+    """
+
+    def __init__(self, clock=None, ttl: float = PAIR_PIN_TTL,
+                 max_failed: int = PAIR_MAX_FAILED,
+                 cooldown: float = PAIR_COOLDOWN_SECONDS):
+        self._clock = clock or time.monotonic
+        self._ttl = float(ttl)
+        self._max_failed = int(max_failed)
+        self._cooldown = float(cooldown)
+        self._lock = threading.Lock()
+        self._code = None
+        self._expires_at = 0.0
+        self._failed = 0
+        self._cooldown_until = 0.0
+
+    def start(self) -> tuple:
+        """Mint a fresh 4-digit CSPRNG PIN, resetting expiry, failures and cooldown.
+        Returns (code, expiresIn). Never logs the PIN."""
+        code = f"{secrets.randbelow(10000):04d}"
+        with self._lock:
+            now = self._clock()
+            self._code = code
+            self._expires_at = now + self._ttl
+            self._failed = 0
+            self._cooldown_until = 0.0
+        return code, int(self._ttl)
+
+    def status(self) -> tuple:
+        """Return (active, expiresIn) where expiresIn is in 1..120 when active else 0."""
+        with self._lock:
+            now = self._clock()
+            if now < self._cooldown_until:
+                return False, 0
+            if self._code is not None and now < self._expires_at:
+                rem = int(math.ceil(self._expires_at - now))
+                rem = max(1, min(int(self._ttl), rem))
+                return True, rem
+            if self._code is not None:
+                self._code = None
+                self._expires_at = 0.0
+                self._failed = 0
+            return False, 0
+
+    def redeem(self, code: str, client_ip: str = None) -> tuple:
+        """Verify and consume a normalized 4-digit pairing code.
+
+        Check order (under lock):
+          1. Active cooldown -> (429, {"ok": False, "error": "too many attempts", "retryAfter": <ceil_s>})
+          2. No active PIN or expired -> clear PIN, (403, {"ok": False, "error": "pairing not active"})
+          3. Constant-time compare via hmac.compare_digest:
+             - 1..4 wrong -> (401, {"ok": False, "error": "invalid pairing code", "remainingAttempts": <5-n>})
+             - 5th wrong -> clear PIN, 60 s cooldown, audit log, (429, {"ok": False, "error": "too many attempts", "retryAfter": 60})
+             - match -> consume PIN immediately, (200, {"ok": True})
+        Never logs the code.
+        """
+        sent = code.encode("utf-8", "surrogatepass") if isinstance(code, str) else b""
+        locked_out = False
+        with self._lock:
+            now = self._clock()
+            if now < self._cooldown_until:
+                retry = max(1, int(math.ceil(self._cooldown_until - now)))
+                return 429, {
+                    "ok": False,
+                    "error": "too many attempts",
+                    "retryAfter": retry,
+                }
+            if self._cooldown_until:
+                self._cooldown_until = 0.0
+            if self._code is None or now >= self._expires_at:
+                self._code = None
+                self._expires_at = 0.0
+                self._failed = 0
+                return 403, {"ok": False, "error": "pairing not active"}
+            expected = self._code.encode("ascii")
+            if not hmac.compare_digest(sent, expected):
+                self._failed += 1
+                if self._failed >= self._max_failed:
+                    self._code = None
+                    self._expires_at = 0.0
+                    self._failed = 0
+                    self._cooldown_until = now + self._cooldown
+                    retry = int(self._cooldown)
+                    locked_out = True
+                else:
+                    remaining = self._max_failed - self._failed
+                    return 401, {
+                        "ok": False,
+                        "error": "invalid pairing code",
+                        "remainingAttempts": remaining,
+                    }
+            else:
+                self._code = None
+                self._expires_at = 0.0
+                self._failed = 0
+                return 200, {"ok": True}
+        if locked_out:
+            who = f" from {client_ip}" if client_ip else ""
+            log(f"AUDIT PAIR lockout after {self._max_failed} failed attempts{who}")
+            return 429, {
+                "ok": False,
+                "error": "too many attempts",
+                "retryAfter": retry,
+            }
+
 
 
 # ---- Browser page (PROTOCOL.md "Browser page") ------------------------------
@@ -4650,6 +5232,8 @@ _VIEW_PAGE_CSP = _view_page_csp(_VIEW_PAGE)
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="Pulse Windows Agent")
+    ap.add_argument("--pair", action="store_true",
+                    help="start a 120 s 4-digit LAN pairing PIN on the running agent and exit")
     ap.add_argument("--relay-pair", action="store_true",
                     help="print a relay pairing code + link/QR for the phone and exit")
     ap.add_argument("--relay-devices", action="store_true",
@@ -4662,6 +5246,8 @@ def main(argv=None):
                     help="same, with a new link: every older one stops working")
     args = ap.parse_args(argv)
     config = load_config()
+    if args.pair:
+        return lan_pair(config)
     if args.relay_pair:
         return relay_pair(config)
     if args.relay_devices:
@@ -4673,11 +5259,16 @@ def main(argv=None):
     bind_host = config.get("bindHost", "0.0.0.0")
     server = PulseServer((bind_host, int(config["port"])), Handler)
     server.config = config
+    paired_devices = PairedDevices()
+    server.paired_devices = paired_devices
+    server.pairing_session = PairingSession()
+    atexit.register(paired_devices.flush)
     sampler = Sampler(config)
     server.sampler = sampler
     sampler.start()
 
     agent_id = _load_agent_id()
+    server.agent_id = agent_id
     recorder = HistoryRecorder(sampler, config, agent_id)
     server.history = recorder
     if recorder.enabled:
@@ -4735,6 +5326,7 @@ def main(argv=None):
             relay.stop()
         if discovery:
             discovery.stop()
+        paired_devices.flush()
         server.shutdown()
     return 0
 
