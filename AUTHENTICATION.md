@@ -16,12 +16,44 @@ its kill/power guards, and nothing else. Everything above the pipe
 
 ## LAN: X-Pulse-Token
 
-Every agent endpoint except `GET /health` and the browser page requires the header
+Every agent endpoint except `GET /health`, the browser page (`GET /`), and the
+LAN-only pairing routes (`GET /pair/discover`, `POST /pair`) requires the header
 `X-Pulse-Token: <token>`, compared in constant time; wrong or missing → 401
-plus an `AUDIT 401` line in `agent.log` with the client IP. The token is
-generated on first run (uuid4 hex), stored in `config.json` and never logged.
+plus an `AUDIT 401` line in `agent.log` with the client IP. The agent accepts
+either the master token generated on first run (uuid4 hex, stored in
+`config.json` and never logged) or any per-device token issued by PIN pairing
+(stored as a SHA-256 hash in `paired_devices.json`).
 Kill/power gating (`enableKill`, `enablePower`, the system denylist, power
 delay) is enforced by the agent on every call — LAN or relay.
+
+## Pair with a PIN
+
+Devices on the same LAN can pair without copying the master token or scanning a
+QR code:
+
+1. **Start a PIN on the host PC.** Open **Setup** in CoreGauge (under **Pair a
+   device**, or click **New code**), or run `CoreGaugeAgent.exe --pair`
+   (`python agent.py --pair`) in a terminal. The agent generates a one-shot
+   4-digit PIN valid for 120 seconds and prints/shows it locally only (never
+   logged).
+2. **Pair from the other device.** In CoreGauge on another PC, open **Setup**,
+   enable **Monitor another PC**, and click **Scan LAN** (probes
+   `GET /pair/discover`) or enter the host's IP and the 4-digit code under
+   **Add PC by IP + 4-digit code**. QR links and manual host/port/token entry
+   remain available under **QR link or manual token**.
+3. **Scoped token + revocation.** `POST /pair` consumes the PIN immediately and
+   mints a unique 64-hex token for that device. The agent stores only its
+   SHA-256 hash in `paired_devices.json` (`0600`), so each device can be revoked
+   individually from **Setup → Pair a device → Paired devices → Revoke** without
+   rotating the master token. When the relay is enabled and registered,
+   `POST /pair` also mints and returns `relayUrl` and `deviceToken` inline
+   (best-effort) so away-from-home access works without re-pairing.
+
+Safeguards: 4 wrong guesses return `401` with remaining attempts; the 5th clears
+the PIN and enforces a 60-second cooldown (`429`). All `/pair*` routes refuse
+relay-proxied traffic (`403`), and `/pair/start`, `/pair/devices`, and
+`/pair/revoke` are loopback-only and require `X-Pulse-Token`. Wire shapes live
+in [pulse-agent/PROTOCOL.md](pulse-agent/PROTOCOL.md).
 
 ## LAN: the browser page's view-only key
 

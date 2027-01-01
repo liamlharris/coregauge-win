@@ -8,6 +8,7 @@ pulsewin.json
 agent_id.json
 relay_secret.json
 view_key.json
+paired_devices.json
 discovery_rule_asked
 *.log
 *.pyc

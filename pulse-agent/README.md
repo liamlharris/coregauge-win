@@ -163,6 +163,13 @@ includes it. "Pulse" in file names and settings is CoreGauge's earlier name.
 LAN discovery (on by default): the agent announces this PC on the local network (mDNS, UDP 5353) so the
 phone app lists it by itself. Set `"discoveryEnabled": false` and restart to disable.
 
+LAN PIN pairing: `python agent.py --pair` (or `CoreGaugeAgent.exe --pair`) reads the master token from
+`config.json`, calls loopback `POST /pair/start` on the running agent, and prints a one-shot 4-digit
+pairing PIN and its remaining seconds (120 s) to stdout only (never logged). Clients on the same LAN
+redeem it via `POST /pair` for a per-device 64-hex token; only its SHA-256 hash is saved in
+`paired_devices.json` (git-ignored, `0600`), and devices can be revoked individually from the app.
+Details: [PROTOCOL.md](PROTOCOL.md) ("Pairing") and [AUTHENTICATION.md](../AUTHENTICATION.md#pair-with-a-pin).
+
 Browser page (on by default): `python agent.py --view-link` prints the link and QR code of a
 view-only page with this PC's readings, for devices without the app (the app shows the same link
 in Setup). `--new-view-link` makes a new link and ends the old one. The key is in `view_key.json`
@@ -186,6 +193,7 @@ service is unaffected if the relay is unreachable. Full auth story:
 | `supervise_agent.py` | Auto-restart supervisor for the agent (logs to `supervisor.log`) |
 | `PROTOCOL.md` | Wire protocol spec for the app (endpoints, JSON shapes, auth) |
 | `config.json` | Settings + the shared **token** — do NOT copy, commit or share it |
+| `paired_devices.json` | SHA-256 hashes and metadata of PIN-paired client tokens (git-ignored, `0600`) |
 | `agent.log` | Audit trail (who called kill/power, 401 rejections) |
 | `FIX_FIREWALL.bat` | Run once **as admin**: opens the firewall for port 8770 + registers the agent's logon task |
 | `run_agent.bat` | Manual launcher |
@@ -211,10 +219,13 @@ service is unaffected if the relay is unreachable. Full auth story:
 | `test_gpus.py` | AMD, Intel and multi-GPU readings: usage, memory, temperature and order, with stand-ins for Windows' counters. On Windows it also checks the real calls and constants (no particular GPU needed); CI runs it there |
 | `test_alerts.py` | Smart Alert events (37 checks): when a long GPU or CPU job counts as finished, the limits for heat, memory, CPU and disk, unexpected restarts, repeats, and what waits for the relay. Made-up samples: no server, no sleeping |
 | `test_relay.py` | Relay transport battery on isolated instances (:8793 + a stdlib fake relay on :8794): relayEnabled=false sends zero relay traffic and writes no secret; enabled registers once, sends X-Agent-Id + bearer, replays frames through the real handler (snapshot 200, bad/missing token 401, kill policy 403/400, kill 200 + AUDIT, unknown path 404), reconnects after the relay drops, logs state changes with no secret. `--agent <path>` runs it against another agent.py |
+| `test_pairing_store.py` | Unit tests for `paired_devices.json` (SHA-256-only storage, atomic writes, constant-time token match, `lastUsedAt` flush throttling, revoke, and `Handler._authorized` integration) |
+| `test_pairing_session.py` | Fake-clock unit tests for 120 s one-shot 4-digit PIN lifecycle, 4-wrong/401 + 5th/429 60 s cooldown, concurrency, and no-PIN logging |
+| `test_pairing_endpoints.py` | Ephemeral-port HTTP battery for `GET /pair/discover`, `POST /pair`, loopback `POST /pair/start`, `GET /pair/devices`, `POST /pair/revoke`, relay 403 guard, framing/JSON errors, inline relay mint, and `--pair` CLI |
 
 ## Safety rules baked in
 
-- Token auth (constant-time compare) on everything except `/health` and the browser page.
+- Token auth (constant-time compare) on everything except `/health`, the browser page, and LAN-only `/pair/discover` + `/pair`. Paired client tokens are stored only as SHA-256 hashes in `paired_devices.json` and can be revoked individually.
 - The browser page's link has its own key, which reads and does nothing else.
 - Kill denylist: critical Windows processes can never be killed via the API.
 - Kill supervision-chain guard: the agent's parent / `supervise_agent.py`
