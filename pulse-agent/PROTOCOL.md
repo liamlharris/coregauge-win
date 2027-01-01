@@ -6,10 +6,13 @@ live system stats and process/power control over LAN HTTP. The Pulse iPhone app
 network client.
 
 - **Base URL**: `http://<windows-lan-ip>:8770` (port from `config.json`)
-- **Auth**: every endpoint EXCEPT `GET /health` requires header `X-Pulse-Token: <token>`.
-  Token lives in `config.json` next to the agent (generated on first run). Never commit it. Two
-  exceptions belong to the [browser page](#browser-page-get-): `GET /` itself, and a
-  view-only key that opens `GET /snapshot` and `GET /history`.
+- **Auth**: every endpoint EXCEPT `GET /health`, `GET /pair/discover`, and
+  `POST /pair` requires header `X-Pulse-Token: <token>`. Accepted tokens are the
+  master token in `config.json` (generated on first run; never commit it) OR any
+  per-device token stored by SHA-256 in `paired_devices.json` (see
+  [Pairing](#pairing)). Two exceptions belong to the
+  [browser page](#browser-page-get-): `GET /` itself, and a view-only key that
+  opens `GET /snapshot` and `GET /history`.
 - **Errors**: non-2xx responses carry `{"error": "<message>"}`. Codes:
   400 bad input (malformed or non-object JSON body, invalid fields, unsupported
   `Transfer-Encoding`, unparseable or ambiguous `Content-Length`), 401 unauthorized, 403 denied by policy, 404 unknown
@@ -436,6 +439,78 @@ first call), `{"renew": true}` for a new one, which ends every link made before.
   be saved. Older agents answer 404.
 - AUDIT-logged as `AUDIT VIEW-LINK shown|renewed from <ip>`; the key is never logged.
 
+## Pairing
+
+Additive LAN 4-digit PIN pairing (same HTTP/1.1 framing rules as above; all
+`/pair*` errors carry `{"ok": false, "error": "<message>"}`). Strictly LAN-only:
+requests arriving through the relay tunnel are rejected on all `/pair*` routes with
+`403 {"ok": false, "error": "pairing is LAN-only"}`.
+
+### GET /pair/discover  (no auth, LAN only)
+Probe for LAN sweeps and mDNS enrichment. Does NOT call `note_activity` (keeps
+the idle sampler at 60 s) and NEVER exposes the active PIN.
+→ 200:
+```json
+{"ok": true, "version": 1, "pcName": "DESKTOP-XXXX",
+ "agentId": "3f2b9c7e-...", "pairing": true, "expiresIn": 114}
+```
+- `pairing`: `true` only while an unconsumed, unexpired, unlocked PIN is active.
+- `expiresIn`: integer ceiling seconds remaining (`1..120`), else `0`.
+- Older agents answer 401 or 404; clients fall back to `GET /health` with
+  `pairing: false`.
+
+### POST /pair/start  (X-Pulse-Token auth, loopback only)
+Starts (or replaces) a 120 s one-shot 4-digit CSPRNG PIN inside the running
+agent. Used by the local GUI and `python agent.py --pair` (which reads the
+master token from `config.json`, calls loopback `POST /pair/start`, and prints
+the PIN and seconds left to stdout only — never `agent.log`).
+- Check order: framing + JSON object (`{}` or empty) → relay 403 → peer IP in
+  `{127.0.0.1, ::1, ::ffff:127.0.0.1}` else `403 {"ok": false, "error": "loopback only"}`
+  → valid `X-Pulse-Token` else `401 {"ok": false, "error": "unauthorized"}`.
+- → 200 `{"ok": true, "code": "0482", "expiresIn": 120}` (resets failed attempts
+  and cooldown; `code` is never logged).
+
+### POST /pair  (no auth, LAN only)
+Redeems the active 4-digit PIN for a newly minted per-client scoped token.
+- Request: `{"code": "0482", "label": "Optional device name"}`. `code` has
+  whitespace and `-` stripped and must match `^[0-9]{4}$`; `label` is optional
+  (`null` or omitted → `"Paired Device"`, control chars stripped, trimmed,
+  64-char max). Invalid format → `400 {"ok": false, "error": "invalid pairing code format"}`
+  without burning an attempt.
+- Check order under lock:
+  1. Active cooldown → `429 {"ok": false, "error": "too many attempts", "retryAfter": <ceil_sec>}`.
+  2. No active PIN or expired → `403 {"ok": false, "error": "pairing not active"}`.
+  3. Constant-time compare:
+     - Mismatch 1–4 → `401 {"ok": false, "error": "invalid pairing code", "remainingAttempts": <4..1>}`.
+     - 5th mismatch → clears PIN, sets 60 s cooldown, audit-logs lockout, returns
+       `429 {"ok": false, "error": "too many attempts", "retryAfter": 60}`.
+     - Match → consumes PIN immediately (one-shot), mints a 64-lowercase-hex
+       token + UUIDv4 `clientId`, stores only its SHA-256 in
+       `paired_devices.json` (`0600`, atomic replace; accepted by `X-Pulse-Token`
+       via constant-time match alongside the master token), audit-logs
+       `clientId`, `label`, and IP (never the token), and performs a best-effort
+       inline relay `deviceToken` mint (~3 s timeout, non-fatal) when
+       `relayEnabled` is true and the agent is registered with the relay.
+- → 200:
+```json
+{"ok": true, "version": 1, "token": "<64-hex>", "clientId": "<uuid4>",
+ "pcName": "DESKTOP-XXXX", "agentId": "3f2b9c7e-...",
+ "relayUrl": "https://relay.coregauge.app", "deviceToken": "<token>"}
+```
+  `relayUrl` and `deviceToken` are omitted unless the inline relay mint succeeded.
+
+### GET /pair/devices  (X-Pulse-Token auth, loopback only)
+Returns public metadata for all paired devices (never `tokenSha256`) for the
+local host UI without calling `note_activity()`. Same check order as
+`POST /pair/start` (framing → relay 403 → loopback 403 → token 401).
+→ 200: `{"ok": true, "devices": [{"id": "<uuid4>", "label": "...", "createdAt": "...", "lastUsedAt": "...", "ip": "..."}]}`.
+
+### POST /pair/revoke  (X-Pulse-Token auth, loopback only)
+Body: `{"id": "<device-id>"}`. Revokes a paired device immediately in memory
+and persists `paired_devices.json`. Same check order as `POST /pair/start`.
+→ 200 `{"ok": true, "id": "<device-id>"}`, 400 `invalid device id`, or 404
+`device not found`. Audit-logged as `AUDIT PAIR revoke id=... from <ip>`.
+
 ## Browser page (`GET /`)
 Optional (`webViewer`, default on). A page the agent serves by itself, so a
 device without the app can watch this PC on the same network: readings, 1 h /
@@ -480,7 +555,7 @@ handler, `X-Pulse-Token`, the kill denylist, `enableKill` and `enablePower`
 apply unchanged (loopback requests appear in AUDIT lines as `127.0.0.1`).
 Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded, and the agent
 adds `X-CoreGauge-Via-Relay: 1` to every replayed request so LAN-only routes
-(`POST /relay/device-token`) can refuse tunnel traffic. Per-request
+(`POST /relay/device-token`, `GET /pair/discover`, `GET /pair/devices`, `POST /pair`, `POST /pair/start`, `POST /pair/revoke`) can refuse tunnel traffic. Per-request
 timeout 5 s; keepalive ping/pong 30 s; reconnect with exponential backoff
 (1 s → 60 s cap, jittered), one log line per state change. Full relay
 contract: `Shared/CoreGauge-Relay-Contract.md`.
