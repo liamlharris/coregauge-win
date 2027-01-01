@@ -443,7 +443,7 @@ first call), `{"renew": true}` for a new one, which ends every link made before.
 
 Additive LAN 4-digit PIN pairing (same HTTP/1.1 framing rules as above; all
 `/pair*` errors carry `{"ok": false, "error": "<message>"}`). Strictly LAN-only:
-requests arriving through the relay tunnel are rejected on all three routes with
+requests arriving through the relay tunnel are rejected on all `/pair*` routes with
 `403 {"ok": false, "error": "pairing is LAN-only"}`.
 
 ### GET /pair/discover  (no auth, LAN only)
@@ -499,6 +499,18 @@ Redeems the active 4-digit PIN for a newly minted per-client scoped token.
 ```
   `relayUrl` and `deviceToken` are omitted unless the inline relay mint succeeded.
 
+### GET /pair/devices  (X-Pulse-Token auth, loopback only)
+Returns public metadata for all paired devices (never `tokenSha256`) for the
+local host UI without calling `note_activity()`. Same check order as
+`POST /pair/start` (framing → relay 403 → loopback 403 → token 401).
+→ 200: `{"ok": true, "devices": [{"id": "<uuid4>", "label": "...", "createdAt": "...", "lastUsedAt": "...", "ip": "..."}]}`.
+
+### POST /pair/revoke  (X-Pulse-Token auth, loopback only)
+Body: `{"id": "<device-id>"}`. Revokes a paired device immediately in memory
+and persists `paired_devices.json`. Same check order as `POST /pair/start`.
+→ 200 `{"ok": true, "id": "<device-id>"}`, 400 `invalid device id`, or 404
+`device not found`. Audit-logged as `AUDIT PAIR revoke id=... from <ip>`.
+
 ## Browser page (`GET /`)
 Optional (`webViewer`, default on). A page the agent serves by itself, so a
 device without the app can watch this PC on the same network: readings, 1 h /
@@ -543,7 +555,7 @@ handler, `X-Pulse-Token`, the kill denylist, `enableKill` and `enablePower`
 apply unchanged (loopback requests appear in AUDIT lines as `127.0.0.1`).
 Only `X-Pulse-Token`, `Content-Type`, `Accept` are forwarded, and the agent
 adds `X-CoreGauge-Via-Relay: 1` to every replayed request so LAN-only routes
-(`POST /relay/device-token`, `GET /pair/discover`, `POST /pair`, `POST /pair/start`) can refuse tunnel traffic. Per-request
+(`POST /relay/device-token`, `GET /pair/discover`, `GET /pair/devices`, `POST /pair`, `POST /pair/start`, `POST /pair/revoke`) can refuse tunnel traffic. Per-request
 timeout 5 s; keepalive ping/pong 30 s; reconnect with exponential backoff
 (1 s → 60 s cap, jittered), one log line per state change. Full relay
 contract: `Shared/CoreGauge-Relay-Contract.md`.

@@ -17,6 +17,22 @@ export struct GaugeLine {
     readings: string,
 }
 
+// One device paired to this PC's agent (shown in host Settings with Revoke).
+export struct PairedDeviceRow {
+    id: string,
+    label: string,
+    detail: string,
+}
+
+// One LAN PC discovered via /24 /pair/discover sweep (shown in client Settings).
+export struct DiscoveredPcRow {
+    pc-name: string,
+    host: string,
+    port: string,
+    host-port: string,
+    ready: bool,
+}
+
 component UsageRing inherits Rectangle {
     in property <string> value-text: "—";
     in property <string> unit-text: "";
@@ -432,6 +448,25 @@ export component AppWindow inherits Window {
     in property <string> pair-uri: "";
     in-out property <string> pair-input: "";
     in property <string> pair-match-code: "";
+    // --- host PIN pairing & paired devices ---
+    in property <string> host-pin-code: "";
+    in property <string> host-pin-countdown: "";
+    in property <bool> host-pin-active: false;
+    in property <bool> host-pin-busy: false;
+    in property <string> host-pin-status: "";
+    in property <[PairedDeviceRow]> paired-devices: [];
+    // --- client LAN scan & IP + PIN pairing ---
+    in property <bool> lan-scanning: false;
+    in property <string> lan-scan-status: "";
+    in property <[DiscoveredPcRow]> discovered-pcs: [];
+    in-out property <string> pin-pair-host: "";
+    in-out property <string> pin-pair-port: "8770";
+    in-out property <string> pin-pair-code: "";
+    in-out property <string> pin-pair-label: "";
+    in property <bool> pin-pair-busy: false;
+    in property <string> pin-pair-status: "";
+    in property <bool> pin-pair-error: false;
+    in-out property <bool> show-advanced-pair: false;
     in property <image> view-qr;
     in property <string> view-url: "";
     in property <string> view-msg: "";
@@ -472,6 +507,11 @@ export component AppWindow inherits Window {
     callback back-power();
     callback copy-pair-link();
     callback apply-pair-link();
+    callback start-host-pin();
+    callback revoke-paired-device(id: string);
+    callback scan-lan();
+    callback select-discovered-pc(host: string, port: string);
+    callback pair-by-pin();
     callback make-view-link(renew: bool);
     callback copy-view-link();
     callback open-view-link();
@@ -1068,45 +1108,224 @@ export component AppWindow inherits Window {
                                     Rectangle { horizontal-stretch: 1; }
                                     Switch { checked <=> root.cfg-remote; }
                                 }
-                                if root.cfg-remote : VerticalBox {
-                                    spacing: 12px;
-                                    Text { text: "Paste a coregauge://pair link from the other PC, or fill in the fields manually below."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        LineEdit {
-                                            text <=> root.pair-input;
-                                            placeholder-text: "coregauge://pair?v=1&...";
-                                            horizontal-stretch: 1;
-                                        }
-                                        Button { text: "Apply"; clicked => { root.apply-pair-link(); } }
-                                    }
-                                    if root.pair-match-code != "" : Rectangle {
-                                        background: root.pal-success.with-alpha(0.14);
-                                        border-radius: 10px;
-                                        HorizontalLayout {
-                                            padding: 8px;
+                                if root.cfg-remote : VerticalLayout {
+                                    spacing: 10px;
+                                    // --- Client: Scan LAN ---
+                                    Rectangle {
+                                        background: root.pal-track.with-alpha(0.35);
+                                        border-radius: 14px;
+                                        VerticalLayout {
+                                            padding: 12px;
                                             spacing: 8px;
-                                            alignment: center;
-                                            Text { text: "Match code:"; color: root.pal-text-2; font-size: 11px; vertical-alignment: center; }
-                                            Text { text: root.pair-match-code; color: root.pal-success; font-size: 16px; font-weight: 800; vertical-alignment: center; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: "Nearby PCs";
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    color: root.pal-text;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                }
+                                                Button {
+                                                    text: root.lan-scanning ? "Scanning…" : "Scan LAN";
+                                                    height: 28px;
+                                                    enabled: !root.lan-scanning;
+                                                    clicked => { root.scan-lan(); }
+                                                }
+                                            }
+                                            if root.lan-scan-status != "" : Text {
+                                                text: root.lan-scan-status;
+                                                color: root.pal-text-2;
+                                                font-size: 10px;
+                                                wrap: word-wrap;
+                                            }
+                                            for pc in root.discovered-pcs : Rectangle {
+                                                background: root.pal-card;
+                                                border-radius: 10px;
+                                                border-width: 1px;
+                                                border-color: root.pal-card-border;
+                                                TouchArea {
+                                                    clicked => {
+                                                        root.pin-pair-host = pc.host;
+                                                        root.pin-pair-port = pc.port;
+                                                        root.select-discovered-pc(pc.host, pc.port);
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    padding: 8px;
+                                                    spacing: 8px;
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        spacing: 2px;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: pc.pc-name != "" ? pc.pc-name : pc.host-port;
+                                                            color: root.pal-text;
+                                                            font-size: 12px;
+                                                            font-weight: 700;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: pc.host-port;
+                                                            color: root.pal-text-2;
+                                                            font-size: 10px;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+                                                    if pc.ready : VerticalLayout {
+                                                        alignment: center;
+                                                        Rectangle {
+                                                            height: 22px;
+                                                            border-radius: 11px;
+                                                            background: root.pal-success.with-alpha(0.16);
+                                                            HorizontalLayout {
+                                                                padding-left: 8px;
+                                                                padding-right: 8px;
+                                                                alignment: center;
+                                                                Text {
+                                                                    text: "Ready to pair";
+                                                                    color: root.pal-success;
+                                                                    font-size: 10px;
+                                                                    font-weight: 700;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "Host"; color: root.pal-text-2; font-size: 12px; width: 64px; }
-                                        LineEdit { text <=> root.cfg-host; }
+
+                                    // --- Client: Add PC by IP + 4-digit code ---
+                                    Rectangle {
+                                        background: root.pal-track.with-alpha(0.35);
+                                        border-radius: 14px;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 8px;
+                                            Text { text: "Add PC by IP + 4-digit code"; font-size: 13px; font-weight: 700; color: root.pal-text; }
+                                            Text { text: "Pick a nearby PC above or type its LAN IP, then enter the 4-digit code shown on that PC."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text { text: "Host"; color: root.pal-text-2; font-size: 12px; width: 52px; vertical-alignment: center; }
+                                                LineEdit { text <=> root.pin-pair-host; placeholder-text: "192.168.1.50"; horizontal-stretch: 1; }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text { text: "Port"; color: root.pal-text-2; font-size: 12px; width: 52px; vertical-alignment: center; }
+                                                LineEdit { text <=> root.pin-pair-port; placeholder-text: "8770"; horizontal-stretch: 1; }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text { text: "Code"; color: root.pal-text-2; font-size: 12px; width: 52px; vertical-alignment: center; }
+                                                LineEdit {
+                                                    text <=> root.pin-pair-code;
+                                                    placeholder-text: "4-digit code";
+                                                    horizontal-stretch: 1;
+                                                    accepted => {
+                                                        if !root.pin-pair-busy {
+                                                            root.pair-by-pin();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text { text: "Label"; color: root.pal-text-2; font-size: 12px; width: 52px; vertical-alignment: center; }
+                                                LineEdit { text <=> root.pin-pair-label; placeholder-text: "This PC (optional)"; horizontal-stretch: 1; }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: end;
+                                                Button {
+                                                    text: root.pin-pair-busy ? "Pairing…" : "Pair";
+                                                    primary: true;
+                                                    height: 28px;
+                                                    enabled: !root.pin-pair-busy;
+                                                    clicked => { root.pair-by-pin(); }
+                                                }
+                                            }
+                                            if root.pin-pair-status != "" : Text {
+                                                text: root.pin-pair-status;
+                                                color: root.pin-pair-error ? root.pal-danger : root.pal-text-2;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
                                     }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "Port"; color: root.pal-text-2; font-size: 12px; width: 64px; }
-                                        LineEdit { text <=> root.cfg-port; }
-                                    }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "Token"; color: root.pal-text-2; font-size: 12px; width: 64px; }
-                                        LineEdit {
-                                            text <=> root.cfg-token;
-                                            placeholder-text: root.token-set ? "(hidden - type to replace)" : "(none set)";
+
+                                    // --- Collapsible disclosure: QR link & manual token ---
+                                    Rectangle {
+                                        background: root.pal-track.with-alpha(0.22);
+                                        border-radius: 12px;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 10px;
+                                            Rectangle {
+                                                height: 26px;
+                                                border-radius: 8px;
+                                                TouchArea {
+                                                    clicked => { root.show-advanced-pair = !root.show-advanced-pair; }
+                                                }
+                                                HorizontalLayout {
+                                                    padding-left: 4px;
+                                                    padding-right: 4px;
+                                                    alignment: start;
+                                                    Text {
+                                                        text: (root.show-advanced-pair ? "▾ " : "▸ ") + "QR link or manual token";
+                                                        color: root.pal-text-2;
+                                                        font-size: 12px;
+                                                        font-weight: 700;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            if root.show-advanced-pair : VerticalLayout {
+                                                spacing: 10px;
+                                                Text { text: "Paste a coregauge://pair link from the other PC, or fill in the fields manually below."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    LineEdit {
+                                                        text <=> root.pair-input;
+                                                        placeholder-text: "coregauge://pair?v=1&...";
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                    Button { text: "Apply"; clicked => { root.apply-pair-link(); } }
+                                                }
+                                                if root.pair-match-code != "" : Rectangle {
+                                                    background: root.pal-success.with-alpha(0.14);
+                                                    border-radius: 10px;
+                                                    HorizontalLayout {
+                                                        padding: 8px;
+                                                        spacing: 8px;
+                                                        alignment: center;
+                                                        Text { text: "Match code:"; color: root.pal-text-2; font-size: 11px; vertical-alignment: center; }
+                                                        Text { text: root.pair-match-code; color: root.pal-success; font-size: 16px; font-weight: 800; vertical-alignment: center; }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Text { text: "Host"; color: root.pal-text-2; font-size: 12px; width: 52px; vertical-alignment: center; }
+                                                    LineEdit { text <=> root.cfg-host; horizontal-stretch: 1; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Text { text: "Port"; color: root.pal-text-2; font-size: 12px; width: 52px; vertical-alignment: center; }
+                                                    LineEdit { text <=> root.cfg-port; horizontal-stretch: 1; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Text { text: "Token"; color: root.pal-text-2; font-size: 12px; width: 52px; vertical-alignment: center; }
+                                                    LineEdit {
+                                                        text <=> root.cfg-token;
+                                                        placeholder-text: root.token-set ? "(hidden - type to replace)" : "(none set)";
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1120,13 +1339,13 @@ export component AppWindow inherits Window {
                                     border-radius: 14px;
                                     VerticalLayout {
                                         padding: 12px;
-                                        spacing: 8px;
+                                        spacing: 10px;
                                         Text { text: "Pair a device"; font-size: 13px; font-weight: 700; color: root.pal-text; }
-                                        Text { text: "Scan this QR code in CoreGauge on your phone or Mac (or copy the link for another PC) and confirm both screens show the same 4 digits."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
-                                        if root.pair-code != "" : HorizontalLayout {
+                                        Text { text: "Enter this 4-digit code on another device on your LAN, or scan the QR code and confirm the match code."; color: root.pal-text-2; font-size: 10px; wrap: word-wrap; }
+                                        HorizontalLayout {
                                             spacing: 12px;
                                             alignment: center;
-                                            Rectangle {
+                                            if root.pair-code != "" : Rectangle {
                                                 width: 144px;
                                                 height: 144px;
                                                 border-radius: 10px;
@@ -1142,16 +1361,115 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                             VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
                                                 alignment: center;
                                                 spacing: 6px;
-                                                Text { text: "MATCH CODE"; color: root.pal-text-2; font-size: 10px; font-weight: 700; horizontal-alignment: center; }
-                                                Text { text: root.pair-code; color: root.pal-cpu; font-size: 26px; font-weight: 800; horizontal-alignment: center; }
-                                                Button { text: "Copy link"; height: 28px; clicked => { root.copy-pair-link(); } }
+                                                Text {
+                                                    text: "PAIRING PIN";
+                                                    color: root.pal-text-2;
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                }
+                                                Text {
+                                                    text: root.host-pin-code != "" ? root.host-pin-code : "— — — —";
+                                                    color: root.host-pin-active ? root.pal-cpu : root.pal-text-2;
+                                                    font-size: 28px;
+                                                    font-weight: 800;
+                                                    horizontal-alignment: center;
+                                                }
+                                                if root.host-pin-countdown != "" : Text {
+                                                    text: root.host-pin-countdown;
+                                                    color: root.host-pin-active ? root.pal-text-2 : root.pal-warn;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                }
+                                                Button {
+                                                    text: root.host-pin-busy ? "Generating…" : "New code";
+                                                    height: 28px;
+                                                    enabled: !root.host-pin-busy;
+                                                    clicked => { root.start-host-pin(); }
+                                                }
                                             }
                                         }
-                                        HorizontalLayout {
+                                        if root.pair-code != "" : HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "QR match: " + root.pair-code;
+                                                color: root.pal-text-2;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Button {
+                                                text: "Copy link";
+                                                height: 26px;
+                                                clicked => { root.copy-pair-link(); }
+                                            }
+                                        }
+                                        if root.phone-host != "" : HorizontalLayout {
                                             spacing: 8px;
                                             Text { text: root.phone-host + ":" + root.phone-port; color: root.pal-text-2; font-size: 11px; horizontal-alignment: center; }
+                                        }
+                                        if root.host-pin-status != "" : Text {
+                                            text: root.host-pin-status;
+                                            color: root.pal-text-2;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                        Rectangle {
+                                            height: 1px;
+                                            background: root.pal-card-border;
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Paired devices"; font-size: 12px; font-weight: 700; color: root.pal-text; }
+                                            if root.paired-devices.length == 0 : Text {
+                                                text: "No paired devices yet.";
+                                                color: root.pal-text-2;
+                                                font-size: 10px;
+                                            }
+                                            for dev in root.paired-devices : Rectangle {
+                                                background: root.pal-card;
+                                                border-radius: 10px;
+                                                border-width: 1px;
+                                                border-color: root.pal-card-border;
+                                                HorizontalLayout {
+                                                    padding: 8px;
+                                                    spacing: 8px;
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        spacing: 2px;
+                                                        alignment: center;
+                                                        Text {
+                                                            text: dev.label != "" ? dev.label : "Paired Device";
+                                                            color: root.pal-text;
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                            overflow: elide;
+                                                        }
+                                                        if dev.detail != "" : Text {
+                                                            text: dev.detail;
+                                                            color: root.pal-text-2;
+                                                            font-size: 10px;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        Button {
+                                                            text: "Revoke";
+                                                            height: 26px;
+                                                            enabled: !root.host-pin-busy;
+                                                            clicked => { root.revoke-paired-device(dev.id); }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

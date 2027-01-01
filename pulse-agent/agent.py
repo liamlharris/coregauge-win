@@ -2907,7 +2907,7 @@ class Handler(BaseHTTPRequestHandler):
         # connection must close, or leftover bytes desync the keep-alive
         # stream (self-smuggling class).
         path, _, query = self.path.partition("?")
-        is_pair = (path == "/pair/discover")
+        is_pair = path in ("/pair/discover", "/pair/devices")
         if self._te_unsafe():
             self.close_connection = True
             return self._send_err(400, "transfer-encoding not supported", is_pair)
@@ -2922,6 +2922,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         if path == "/pair/discover":
             return self._pair_discover()
+        if path == "/pair/devices":
+            return self._pair_devices()
         if path == "/health":
             payload = {
                 "ok": True, "version": 1,
@@ -3033,7 +3035,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        is_pair = path in ("/pair", "/pair/start")
+        is_pair = path in ("/pair", "/pair/start", "/pair/revoke")
         # Unsafe request framing FIRST, before auth: a chunked (or otherwise
         # unknown) body left unread would desync the keep-alive connection —
         # the classic request-smuggling vector. Refuse uniformly (no route
@@ -3114,7 +3116,49 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"ok": False, "error": "pairing is LAN-only"})
         if path == "/pair/start":
             return self._pair_start()
+        if path == "/pair/revoke":
+            return self._pair_revoke(body)
         return self._pair_redeem(body)
+
+    def _pair_devices(self):
+        """GET /pair/devices: loopback-only, authenticated via X-Pulse-Token.
+        Returns public paired-device metadata (never token hashes) without
+        calling note_activity()."""
+        if self._hdr_all(_VIA_RELAY_HDR):
+            return self._send(403, {"ok": False, "error": "pairing is LAN-only"})
+        ip = self._client_ip()
+        if not _is_loopback_ip(ip):
+            log(f"AUDIT 403 non-loopback GET /pair/devices from {ip}")
+            return self._send(403, {"ok": False, "error": "loopback only"})
+        if not self._authorized():
+            log(f"AUDIT 401 unauthorized GET /pair/devices from {ip}")
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        paired = getattr(self.server, "paired_devices", None)
+        if paired is None:
+            return self._send(503, {"ok": False, "error": "pairing unavailable"})
+        return self._send(200, {"ok": True, "devices": paired.list()})
+
+    def _pair_revoke(self, body: dict):
+        """POST /pair/revoke: loopback-only, authenticated via X-Pulse-Token.
+        Revokes a paired device by id in memory and on disk."""
+        ip = self._client_ip()
+        if not _is_loopback_ip(ip):
+            log(f"AUDIT 403 non-loopback POST /pair/revoke from {ip}")
+            return self._send(403, {"ok": False, "error": "loopback only"})
+        if not self._authorized():
+            log(f"AUDIT 401 unauthorized POST /pair/revoke from {ip}")
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        raw_id = body.get("id")
+        device_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not device_id or len(device_id) > 128:
+            return self._send(400, {"ok": False, "error": "invalid device id"})
+        paired = getattr(self.server, "paired_devices", None)
+        if paired is None:
+            return self._send(503, {"ok": False, "error": "pairing unavailable"})
+        if not paired.revoke(device_id):
+            return self._send(404, {"ok": False, "error": "device not found"})
+        log(f"AUDIT PAIR revoke id={device_id} from {ip}")
+        return self._send(200, {"ok": True, "id": device_id})
 
     def _pair_start(self):
         """POST /pair/start: loopback-only, authenticated via X-Pulse-Token."""

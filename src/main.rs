@@ -7,6 +7,7 @@ slint::include_modules!();
 
 mod api;
 mod cputemp;
+mod discover;
 mod lan;
 mod pairing;
 mod store;
@@ -56,6 +57,14 @@ struct Settings {
     last_update_check: Option<u64>,
     /// The CPU temperature pop-up was answered; Setup keeps offering it.
     cpu_temp_asked: bool,
+    /// Optional inline relay credentials returned by LAN `POST /pair` when the
+    /// remote host agent has a registered relay (remote mode only).
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    relay_device_token: Option<String>,
+    #[serde(default)]
+    relay_agent_id: Option<String>,
 }
 
 impl Default for Settings {
@@ -76,6 +85,9 @@ impl Default for Settings {
             auto_update: true,
             last_update_check: None,
             cpu_temp_asked: false,
+            relay_url: None,
+            relay_device_token: None,
+            relay_agent_id: None,
         }
     }
 }
@@ -508,11 +520,19 @@ fn main() {
                 let mut s = settings.lock().unwrap();
                 s.remote = want_remote;
                 if want_remote {
+                    let conn_changed = s.host != host
+                        || s.port != port
+                        || !token_typed.trim().is_empty();
                     s.host = host;
                     s.port = port;
                     // empty field = keep the currently saved token
                     if !token_typed.trim().is_empty() {
                         s.token = token_typed;
+                    }
+                    if conn_changed {
+                        s.relay_url = None;
+                        s.relay_device_token = None;
+                        s.relay_agent_id = None;
                     }
                 } else {
                     // LOCAL mode: host forced to loopback, port/token from the
@@ -526,6 +546,9 @@ fn main() {
                     } else if !ltoken.is_empty() {
                         s.token = ltoken;
                     }
+                    s.relay_url = None;
+                    s.relay_device_token = None;
+                    s.relay_agent_id = None;
                 }
                 s.poll_ms = poll_ms;
                 s.start_with_windows = want_autostart;
@@ -607,9 +630,11 @@ fn main() {
             });
         });
     }
+    let host_pin = Arc::new(Mutex::new(HostPinState::default()));
     {
         let ui_w = ui.as_weak();
         let settings = settings.clone();
+        let host_pin = host_pin.clone();
         ui.on_toggle_setup(move |show| {
             if let Some(ui) = ui_w.upgrade() {
                 if show {
@@ -617,38 +642,227 @@ fn main() {
                     ui.set_cfg_start_with_windows(autostart_enabled());
                     // revert toggles and clear any unsubmitted token when the
                     // dialog opens (close-without-save keeps current settings)
-                    let s = settings.lock().unwrap();
-                    ui.set_cfg_light_theme(s.light_theme);
-                    ui.set_cfg_remote(s.remote);
-                    ui.set_cfg_auto_update(s.auto_update);
-                    ui.set_token_set(!s.token.is_empty());
-                    ui.set_cfg_token("".into());
-                    ui.set_pair_input("".into());
-                    ui.set_pair_match_code("".into());
-                    viewlink::reset(&ui);
-                    let host = if s.remote { s.host.clone() } else { lan_ip() };
-                    if host.is_empty() {
-                        ui.set_pair_uri("".into());
-                        ui.set_pair_code("".into());
-                        ui.set_pair_qr(slint::Image::default());
-                        ui.set_setup_msg("No LAN address \u{2014} connect to a network to pair a device.".into());
-                    } else if !s.token.is_empty() {
-                        let pc = ui.get_pc_name().to_string();
-                        let uri = pairing::pair_uri(&host, s.port, &s.token, &pc);
-                        let code = pairing::pair_code(&host, s.port, &s.token);
-                        ui.set_pair_uri(uri.clone().into());
-                        ui.set_pair_code(pairing::format_code_spaced(&code).into());
-                        if let Some(img) = pairing::qr_image(&uri, 4) {
-                            ui.set_pair_qr(img);
+                    {
+                        let s = settings.lock().unwrap();
+                        ui.set_cfg_light_theme(s.light_theme);
+                        ui.set_cfg_remote(s.remote);
+                        ui.set_cfg_auto_update(s.auto_update);
+                        ui.set_token_set(!s.token.is_empty());
+                        ui.set_cfg_token("".into());
+                        ui.set_pair_input("".into());
+                        ui.set_pair_match_code("".into());
+                        ui.set_pin_pair_code("".into());
+                        ui.set_pin_pair_status("".into());
+                        ui.set_pin_pair_error(false);
+                        if ui.get_pin_pair_port().trim().is_empty() {
+                            ui.set_pin_pair_port("8770".into());
                         }
-                    } else {
-                        ui.set_pair_uri("".into());
-                        ui.set_pair_code("".into());
-                        ui.set_pair_qr(slint::Image::default());
+                        viewlink::reset(&ui);
+                        let host = if s.remote { s.host.clone() } else { lan_ip() };
+                        if host.is_empty() {
+                            ui.set_pair_uri("".into());
+                            ui.set_pair_code("".into());
+                            ui.set_pair_qr(slint::Image::default());
+                            ui.set_setup_msg("No LAN address \u{2014} connect to a network to pair a device.".into());
+                        } else if !s.token.is_empty() {
+                            let pc = ui.get_pc_name().to_string();
+                            let uri = pairing::pair_uri(&host, s.port, &s.token, &pc);
+                            let code = pairing::pair_code(&host, s.port, &s.token);
+                            ui.set_pair_uri(uri.clone().into());
+                            ui.set_pair_code(pairing::format_code_spaced(&code).into());
+                            if let Some(img) = pairing::qr_image(&uri, 4) {
+                                ui.set_pair_qr(img);
+                            }
+                        } else {
+                            ui.set_pair_uri("".into());
+                            ui.set_pair_code("".into());
+                            ui.set_pair_qr(slint::Image::default());
+                        }
                     }
+                    start_host_pin_request(&ui, &settings, &host_pin, true);
                 }
                 ui.set_show_setup(show);
             }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let settings = settings.clone();
+        let host_pin = host_pin.clone();
+        ui.on_start_host_pin(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                start_host_pin_request(&ui, &settings, &host_pin, true);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let settings = settings.clone();
+        ui.on_revoke_paired_device(move |id| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            if ui.get_host_pin_busy() {
+                return;
+            }
+            let id = id.trim().to_string();
+            if id.is_empty() {
+                return;
+            }
+            let (port, token) = local_agent_conn(&settings);
+            if token.is_empty() {
+                ui.set_host_pin_status("Local agent is not configured on this PC.".into());
+                return;
+            }
+            ui.set_host_pin_busy(true);
+            ui.set_host_pin_status("Revoking device\u{2026}".into());
+            let ui_w = ui.as_weak();
+            std::thread::spawn(move || {
+                let client = AgentClient::new("127.0.0.1", port, token);
+                let result = client.revoke(&id).map(|()| client.devices());
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_w.upgrade() else { return };
+                    ui.set_host_pin_busy(false);
+                    match result {
+                        Ok(Ok(devs)) => {
+                            let rows: Vec<PairedDeviceRow> =
+                                devs.iter().map(paired_device_row).collect();
+                            ui.set_paired_devices(ModelRc::new(VecModel::from(rows)));
+                            ui.set_host_pin_status("Device revoked.".into());
+                        }
+                        Ok(Err(e)) => {
+                            ui.set_host_pin_status(
+                                format!("Device revoked, but could not refresh list: {e}").into(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_host_pin_status(format!("Could not revoke device: {e}").into());
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_scan_lan(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            if ui.get_lan_scanning() {
+                return;
+            }
+            ui.set_lan_scanning(true);
+            ui.set_lan_scan_status("Scanning your local network\u{2026}".into());
+            let ui_w = ui.as_weak();
+            let _ = discover::scan_lan_async(move |res| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_w.upgrade() else { return };
+                    ui.set_lan_scanning(false);
+                    match res {
+                        Ok(rows) => {
+                            let total = rows.len();
+                            let ready = rows.iter().filter(|r| r.ready).count();
+                            let ui_rows: Vec<DiscoveredPcRow> =
+                                rows.iter().map(discovered_pc_row).collect();
+                            ui.set_discovered_pcs(ModelRc::new(VecModel::from(ui_rows)));
+                            ui.set_lan_scan_status(lan_scan_status_text(total, ready).into());
+                        }
+                        Err(e) => {
+                            ui.set_discovered_pcs(ModelRc::new(VecModel::from(Vec::new())));
+                            ui.set_lan_scan_status(e.into());
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_select_discovered_pc(move |host, port| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            ui.set_pin_pair_host(host);
+            ui.set_pin_pair_port(port);
+            ui.set_pin_pair_error(false);
+            ui.set_pin_pair_status(
+                "PC selected \u{2014} enter the 4-digit code shown on that PC.".into(),
+            );
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let settings = settings.clone();
+        ui.on_pair_by_pin(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            if ui.get_pin_pair_busy() {
+                return;
+            }
+            let host = ui.get_pin_pair_host().trim().to_string();
+            let port_raw = ui.get_pin_pair_port().to_string();
+            let code_raw = ui.get_pin_pair_code().to_string();
+            let label_raw = ui.get_pin_pair_label().trim().to_string();
+            if host.is_empty() {
+                ui.set_pin_pair_error(true);
+                ui.set_pin_pair_status("Enter a LAN host or IP address.".into());
+                return;
+            }
+            let Some(port) = port_raw.trim().parse::<u16>().ok().filter(|&p| p > 0) else {
+                ui.set_pin_pair_error(true);
+                ui.set_pin_pair_status("Invalid port (1\u{2013}65535).".into());
+                return;
+            };
+            if !api::is_lan_host(&host) {
+                ui.set_pin_pair_error(true);
+                ui.set_pin_pair_status("Pairing is only allowed on your local network.".into());
+                return;
+            }
+            if api::normalize_pair_code(&code_raw).is_none() {
+                ui.set_pin_pair_error(true);
+                ui.set_pin_pair_status("Enter the 4-digit pairing code.".into());
+                return;
+            }
+            let label = if label_raw.is_empty() {
+                std::env::var("COMPUTERNAME").unwrap_or_default()
+            } else {
+                label_raw
+            };
+            ui.set_pin_pair_busy(true);
+            ui.set_pin_pair_error(false);
+            ui.set_pin_pair_status("Pairing\u{2026}".into());
+            let ui_w = ui.as_weak();
+            let settings = settings.clone();
+            std::thread::spawn(move || {
+                let res = api::pair(&host, port, &code_raw, &label);
+                match res {
+                    Ok(paired) => {
+                        let snap_settings = {
+                            let mut s = settings.lock().unwrap();
+                            apply_paired_to_settings(&mut s, &host, port, &paired);
+                            s.clone()
+                        };
+                        let save_err = persist_settings(&snap_settings).err();
+                        let status = pair_success_status(&host, &paired, save_err.as_deref());
+                        let saved_ok = save_err.is_none();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = ui_w.upgrade() else { return };
+                            ui.set_pin_pair_busy(false);
+                            ui.set_pin_pair_code("".into());
+                            ui.set_cfg_remote(true);
+                            ui.set_cfg_host(snap_settings.host.into());
+                            ui.set_cfg_port(snap_settings.port.to_string().into());
+                            ui.set_cfg_token("".into());
+                            ui.set_token_set(true);
+                            ui.set_pin_pair_error(!saved_ok);
+                            ui.set_pin_pair_status(status.clone().into());
+                            ui.set_setup_msg(status.into());
+                        });
+                    }
+                    Err(err) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = ui_w.upgrade() else { return };
+                            ui.set_pin_pair_busy(false);
+                            ui.set_pin_pair_error(true);
+                            ui.set_pin_pair_status(err.into());
+                        });
+                    }
+                }
+            });
         });
     }
     {
@@ -1237,6 +1451,25 @@ fn main() {
         });
     }
 
+    // 1 Hz Slint Timer for the active host pairing PIN countdown. Stops
+    // updating once expired — never silently rotates a fresh PIN.
+    let pin_timer = Timer::default();
+    if !no_timer {
+        let ui_w = ui.as_weak();
+        let host_pin = host_pin.clone();
+        pin_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let disp = {
+                let mut st = host_pin.lock().unwrap();
+                if !st.is_tracking() {
+                    return;
+                }
+                st.tick(Instant::now())
+            };
+            apply_pin_display(&ui, &disp);
+        });
+    }
+
     // Theme sync one-shot: the window-map event re-syncs the context color
     // scheme from the OS theme AFTER our startup apply, so re-apply the
     // user's choice shortly after the event loop starts (minimizes the
@@ -1590,6 +1823,15 @@ fn settings_json(s: &Settings) -> serde_json::Value {
     if s.remote {
         json["port"] = s.port.into();
         json["token"] = s.token.clone().into();
+        if let Some(url) = &s.relay_url {
+            json["relay_url"] = url.clone().into();
+        }
+        if let Some(dt) = &s.relay_device_token {
+            json["relay_device_token"] = dt.clone().into();
+        }
+        if let Some(aid) = &s.relay_agent_id {
+            json["relay_agent_id"] = aid.clone().into();
+        }
     }
     json
 }
@@ -1855,6 +2097,27 @@ fn discover_settings_from(
         if let Some(a) = v.get("cpu_temp_asked").and_then(|x| x.as_bool()) {
             out.cpu_temp_asked = a;
         }
+        if let Some(u) = v
+            .get("relay_url")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            out.relay_url = Some(u.to_string());
+        }
+        if let Some(dt) = v
+            .get("relay_device_token")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            out.relay_device_token = Some(dt.to_string());
+        }
+        if let Some(aid) = v
+            .get("relay_agent_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            out.relay_agent_id = Some(aid.to_string());
+        }
     }
     // Local mode: the agent's config.json is authoritative, so a stale token in
     // our own settings file can never cause a 401.
@@ -1869,6 +2132,9 @@ fn discover_settings_from(
     // file claims.
     if !out.remote {
         out.host = "127.0.0.1".into();
+        out.relay_url = None;
+        out.relay_device_token = None;
+        out.relay_agent_id = None;
     }
     out
 }
@@ -2256,6 +2522,300 @@ fn premium_change_msg(old: Option<&Premium>, new: Option<&Premium>) -> Option<&'
     })
 }
 
+// ---------- LAN PIN pairing state & helpers ----------
+
+/// Display snapshot derived from [`HostPinState`] for the Slint host pairing card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinDisplay {
+    code_text: String,
+    countdown_text: String,
+    active: bool,
+}
+
+/// Pure host-side PIN lifecycle (active -> countdown -> expired).
+/// Never silently rotates when expired; a fresh PIN requires an explicit
+/// `set_active()` from opening Setup or pressing "New code".
+#[derive(Debug, Clone, Default)]
+struct HostPinState {
+    code: String,
+    expires_at: Option<Instant>,
+    expired: bool,
+}
+
+impl HostPinState {
+    fn set_active(&mut self, code: String, expires_in: u32, now: Instant) {
+        if expires_in == 0 || code.is_empty() {
+            self.clear_expired();
+            return;
+        }
+        self.code = code;
+        self.expires_at = Some(now + Duration::from_secs(u64::from(expires_in)));
+        self.expired = false;
+    }
+
+    fn clear_expired(&mut self) {
+        self.code.clear();
+        self.expires_at = None;
+        self.expired = true;
+    }
+
+    fn clear_idle(&mut self) {
+        self.code.clear();
+        self.expires_at = None;
+        self.expired = false;
+    }
+
+    fn is_tracking(&self) -> bool {
+        self.expires_at.is_some()
+    }
+
+    /// Advance countdown to `now` and compute the UI display fields.
+    fn tick(&mut self, now: Instant) -> PinDisplay {
+        if let Some(deadline) = self.expires_at {
+            if now >= deadline {
+                self.clear_expired();
+            } else {
+                let rem = deadline.saturating_duration_since(now);
+                let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+                return PinDisplay {
+                    code_text: pairing::format_code_spaced(&self.code),
+                    countdown_text: format_pin_countdown(secs, false),
+                    active: true,
+                };
+            }
+        }
+        PinDisplay {
+            code_text: String::new(),
+            countdown_text: format_pin_countdown(0, self.expired),
+            active: false,
+        }
+    }
+}
+
+fn format_pin_countdown(remaining_secs: u64, expired: bool) -> String {
+    if remaining_secs > 0 {
+        format!("{remaining_secs}s left")
+    } else if expired {
+        "Expired".to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn apply_pin_display(ui: &AppWindow, disp: &PinDisplay) {
+    set_str_if_changed!(
+        ui,
+        get_host_pin_code,
+        set_host_pin_code,
+        disp.code_text.as_str()
+    );
+    set_str_if_changed!(
+        ui,
+        get_host_pin_countdown,
+        set_host_pin_countdown,
+        disp.countdown_text.as_str()
+    );
+    if ui.get_host_pin_active() != disp.active {
+        ui.set_host_pin_active(disp.active);
+    }
+}
+
+/// Port and master token for THIS PC's local agent (used by loopback-only
+/// host pairing calls even when the UI is currently watching a remote PC).
+fn local_agent_conn(settings: &Arc<Mutex<Settings>>) -> (u16, String) {
+    let (lport, ltoken) = local_conn_defaults();
+    let s = settings.lock().unwrap();
+    if !s.remote && !s.token.is_empty() {
+        (s.port, s.token.clone())
+    } else if !ltoken.is_empty() {
+        (lport, ltoken)
+    } else {
+        (lport, String::new())
+    }
+}
+
+fn start_host_pin_request(
+    ui: &AppWindow,
+    settings: &Arc<Mutex<Settings>>,
+    host_pin: &Arc<Mutex<HostPinState>>,
+    load_devices: bool,
+) {
+    if ui.get_host_pin_busy() {
+        return;
+    }
+    let (port, token) = local_agent_conn(settings);
+    if token.is_empty() {
+        let disp = {
+            let mut st = host_pin.lock().unwrap();
+            st.clear_idle();
+            st.tick(Instant::now())
+        };
+        apply_pin_display(ui, &disp);
+        ui.set_host_pin_status("Local agent is not configured on this PC.".into());
+        return;
+    }
+    ui.set_host_pin_busy(true);
+    ui.set_host_pin_status("".into());
+    let ui_w = ui.as_weak();
+    let host_pin = host_pin.clone();
+    std::thread::spawn(move || {
+        let client = AgentClient::new("127.0.0.1", port, token);
+        let pin_res = client.pair_start();
+        let devs_res = if load_devices && pin_res.is_ok() {
+            Some(client.devices())
+        } else {
+            None
+        };
+        let now = Instant::now();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            ui.set_host_pin_busy(false);
+            match pin_res {
+                Ok(started) => {
+                    let disp = {
+                        let mut st = host_pin.lock().unwrap();
+                        st.set_active(started.code, started.expires_in, now);
+                        st.tick(now)
+                    };
+                    apply_pin_display(&ui, &disp);
+                    match devs_res {
+                        Some(Ok(devs)) => {
+                            let rows: Vec<PairedDeviceRow> =
+                                devs.iter().map(paired_device_row).collect();
+                            ui.set_paired_devices(ModelRc::new(VecModel::from(rows)));
+                            ui.set_host_pin_status("".into());
+                        }
+                        Some(Err(e)) => {
+                            ui.set_host_pin_status(
+                                format!("Could not load paired devices: {e}").into(),
+                            );
+                        }
+                        None => {
+                            ui.set_host_pin_status("".into());
+                        }
+                    }
+                }
+                Err(e) => {
+                    let disp = {
+                        let mut st = host_pin.lock().unwrap();
+                        st.clear_idle();
+                        st.tick(now)
+                    };
+                    apply_pin_display(&ui, &disp);
+                    ui.set_host_pin_status(format!("Could not start pairing code: {e}").into());
+                }
+            }
+        });
+    });
+}
+
+/// Apply a successful LAN `POST /pair` result into `Settings`, writing
+/// host/port/token into the same fields used by the manual token path plus
+/// the optional inline relay fields (clearing stale relay fields if absent).
+fn apply_paired_to_settings(s: &mut Settings, host: &str, port: u16, paired: &api::Paired) {
+    s.remote = true;
+    s.host = host.trim().to_string();
+    s.port = port;
+    s.token = paired.token.clone();
+    match (&paired.relay_url, &paired.device_token) {
+        (Some(url), Some(dt)) if !url.is_empty() && !dt.is_empty() => {
+            s.relay_url = Some(url.clone());
+            s.relay_device_token = Some(dt.clone());
+            s.relay_agent_id = (!paired.agent_id.is_empty()).then(|| paired.agent_id.clone());
+        }
+        _ => {
+            s.relay_url = None;
+            s.relay_device_token = None;
+            s.relay_agent_id = None;
+        }
+    }
+}
+
+fn format_iso_short(ts: &str) -> String {
+    let t = ts.trim();
+    let b = t.as_bytes();
+    if b.len() >= 16 && b[4] == b'-' && b[7] == b'-' && (b[10] == b'T' || b[10] == b' ') && b[13] == b':' {
+        let suffix = if t.ends_with('Z') || t.ends_with('z') {
+            " UTC"
+        } else {
+            ""
+        };
+        format!("{} {}{}", &t[..10], &t[11..16], suffix)
+    } else {
+        t.to_string()
+    }
+}
+
+fn format_device_detail(ip: &str, last_used_at: &str, created_at: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let ip = ip.trim();
+    if !ip.is_empty() {
+        parts.push(ip.to_string());
+    }
+    if !last_used_at.trim().is_empty() {
+        parts.push(format!("Last seen {}", format_iso_short(last_used_at)));
+    } else if !created_at.trim().is_empty() {
+        parts.push(format!("Paired {}", format_iso_short(created_at)));
+    }
+    parts.join(" \u{00b7} ")
+}
+
+fn paired_device_row(dev: &api::PairedDevice) -> PairedDeviceRow {
+    let label = dev.label.trim();
+    PairedDeviceRow {
+        id: dev.id.clone().into(),
+        label: if label.is_empty() {
+            "Paired Device".into()
+        } else {
+            label.into()
+        },
+        detail: format_device_detail(&dev.ip, &dev.last_used_at, &dev.created_at).into(),
+    }
+}
+
+fn discovered_pc_row(row: &discover::DiscoveredRow) -> DiscoveredPcRow {
+    DiscoveredPcRow {
+        pc_name: row.pc_name.clone().into(),
+        host: row.host.clone().into(),
+        port: row.port.to_string().into(),
+        host_port: row.host_port.clone().into(),
+        ready: row.ready,
+    }
+}
+
+fn lan_scan_status_text(total: usize, ready: usize) -> String {
+    if total == 0 {
+        return "No CoreGauge PCs found on your LAN.".into();
+    }
+    let noun = if total == 1 { "PC" } else { "PCs" };
+    if ready > 0 {
+        format!(
+            "Found {total} {noun} ({ready} ready to pair) \u{2014} click one to fill its address."
+        )
+    } else {
+        format!("Found {total} {noun} \u{2014} click one to fill its address.")
+    }
+}
+
+/// User-facing status line after a successful `POST /pair`.
+/// Never includes the PIN, scoped token, or relay device token.
+fn pair_success_status(host: &str, paired: &api::Paired, save_err: Option<&str>) -> String {
+    let name = if paired.pc_name.trim().is_empty() {
+        host.trim()
+    } else {
+        paired.pc_name.trim()
+    };
+    if let Some(err) = save_err {
+        return format!("Paired with {name}, but failed to save settings: {err}");
+    }
+    let relay_note = if paired.relay_url.is_some() && paired.device_token.is_some() {
+        " (with relay)"
+    } else {
+        ""
+    };
+    format!("Paired with {name}{relay_note} \u{2014} connecting\u{2026}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2494,5 +3054,193 @@ mod tests {
         assert!(verify_kill_target(Some(&snap), 4242, "calc.exe").is_err());
         assert!(verify_kill_target(Some(&snap), 9999, "notepad.exe").is_err());
         assert!(verify_kill_target(None, 9999, "notepad.exe").is_ok());
+    }
+
+    #[test]
+    fn host_pin_countdown_ticks_and_expires_without_silent_rotation() {
+        let t0 = Instant::now();
+        let mut st = HostPinState::default();
+        assert!(!st.is_tracking());
+        let idle = st.tick(t0);
+        assert_eq!(
+            idle,
+            PinDisplay {
+                code_text: String::new(),
+                countdown_text: String::new(),
+                active: false,
+            }
+        );
+
+        st.set_active("0429".into(), 120, t0);
+        assert!(st.is_tracking());
+        assert_eq!(
+            st.tick(t0),
+            PinDisplay {
+                code_text: "0 4 2 9".into(),
+                countdown_text: "120s left".into(),
+                active: true,
+            }
+        );
+        // Sub-second remainder rounds up (ceiling seconds, matching host/iOS).
+        assert_eq!(
+            st.tick(t0 + Duration::from_millis(500)).countdown_text,
+            "120s left"
+        );
+        assert_eq!(
+            st.tick(t0 + Duration::from_secs(1)).countdown_text,
+            "119s left"
+        );
+        assert_eq!(
+            st.tick(t0 + Duration::from_millis(119_200)).countdown_text,
+            "1s left"
+        );
+
+        // At exact expiry: clears code, marks Expired, stops tracking, never rotates.
+        let exp = st.tick(t0 + Duration::from_secs(120));
+        assert_eq!(
+            exp,
+            PinDisplay {
+                code_text: String::new(),
+                countdown_text: "Expired".into(),
+                active: false,
+            }
+        );
+        assert!(!st.is_tracking());
+        assert_eq!(st.tick(t0 + Duration::from_secs(180)), exp);
+
+        // Explicit new code restarts cleanly.
+        let t1 = t0 + Duration::from_secs(181);
+        st.set_active("7731".into(), 120, t1);
+        assert!(st.is_tracking());
+        assert_eq!(
+            st.tick(t1),
+            PinDisplay {
+                code_text: "7 7 3 1".into(),
+                countdown_text: "120s left".into(),
+                active: true,
+            }
+        );
+    }
+
+    #[test]
+    fn format_pin_countdown_covers_active_expired_and_idle() {
+        assert_eq!(format_pin_countdown(120, false), "120s left");
+        assert_eq!(format_pin_countdown(1, false), "1s left");
+        assert_eq!(format_pin_countdown(0, true), "Expired");
+        assert_eq!(format_pin_countdown(0, false), "");
+    }
+
+    #[test]
+    fn apply_paired_updates_settings_and_relay_fields_and_roundtrips_json() {
+        let mut s = Settings::default();
+        let paired_with_relay = api::Paired {
+            token: "a".repeat(64),
+            client_id: "cid-1".into(),
+            pc_name: "Studio PC".into(),
+            agent_id: "aid-studio".into(),
+            relay_url: Some("https://relay.example.com".into()),
+            device_token: Some("b".repeat(64)),
+        };
+        apply_paired_to_settings(&mut s, " 192.168.1.44 ", 8770, &paired_with_relay);
+        assert!(s.remote);
+        assert_eq!(s.host, "192.168.1.44");
+        assert_eq!(s.port, 8770);
+        assert_eq!(s.token, "a".repeat(64));
+        assert_eq!(s.relay_url.as_deref(), Some("https://relay.example.com"));
+        assert_eq!(s.relay_device_token.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(s.relay_agent_id.as_deref(), Some("aid-studio"));
+
+        let j = settings_json(&s);
+        assert_eq!(j["host"], "192.168.1.44");
+        assert_eq!(j["port"], 8770);
+        assert_eq!(j["token"], "a".repeat(64));
+        assert_eq!(j["relay_url"], "https://relay.example.com");
+        assert_eq!(j["relay_device_token"], "b".repeat(64));
+        assert_eq!(j["relay_agent_id"], "aid-studio");
+
+        // Roundtrip through disk discovery preserves relay fields in remote mode.
+        let root = make_temp_dir("paired_relay_rt");
+        std::fs::write(root.join("coregauge.json"), j.to_string()).unwrap();
+        let loaded = discover_settings_from(Some(&root), None);
+        assert!(loaded.remote);
+        assert_eq!(loaded.host, "192.168.1.44");
+        assert_eq!(loaded.port, 8770);
+        assert_eq!(loaded.token, "a".repeat(64));
+        assert_eq!(loaded.relay_url.as_deref(), Some("https://relay.example.com"));
+        assert_eq!(
+            loaded.relay_device_token.as_deref(),
+            Some("b".repeat(64).as_str())
+        );
+        assert_eq!(loaded.relay_agent_id.as_deref(), Some("aid-studio"));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Pairing to a LAN-only PC clears any prior relay credentials.
+        let paired_lan_only = api::Paired {
+            token: "c".repeat(64),
+            client_id: "cid-2".into(),
+            pc_name: "Mini PC".into(),
+            agent_id: "aid-mini".into(),
+            relay_url: None,
+            device_token: None,
+        };
+        apply_paired_to_settings(&mut s, "10.0.0.8", 8771, &paired_lan_only);
+        assert!(s.remote);
+        assert_eq!(s.host, "10.0.0.8");
+        assert_eq!(s.port, 8771);
+        assert_eq!(s.token, "c".repeat(64));
+        assert!(s.relay_url.is_none());
+        assert!(s.relay_device_token.is_none());
+        assert!(s.relay_agent_id.is_none());
+        let j2 = settings_json(&s);
+        assert!(j2.get("relay_url").is_none());
+        assert!(j2.get("relay_device_token").is_none());
+        assert!(j2.get("relay_agent_id").is_none());
+    }
+
+    #[test]
+    fn pair_status_never_contains_secrets_and_device_rows_format_cleanly() {
+        let paired = api::Paired {
+            token: "deadbeef".repeat(8),
+            client_id: "cid-9".into(),
+            pc_name: "Gaming PC".into(),
+            agent_id: "aid-g".into(),
+            relay_url: Some("https://relay.example.com".into()),
+            device_token: Some("cafebabe".repeat(8)),
+        };
+        let ok_msg = pair_success_status("192.168.1.9", &paired, None);
+        assert!(ok_msg.contains("Gaming PC"));
+        assert!(ok_msg.contains("(with relay)"));
+        assert!(!ok_msg.contains(&paired.token));
+        assert!(!ok_msg.contains(paired.device_token.as_deref().unwrap()));
+
+        let err_msg = pair_success_status("192.168.1.9", &paired, Some("disk full"));
+        assert!(err_msg.contains("disk full"));
+        assert!(!err_msg.contains(&paired.token));
+        assert!(!err_msg.contains(paired.device_token.as_deref().unwrap()));
+
+        assert_eq!(
+            lan_scan_status_text(0, 0),
+            "No CoreGauge PCs found on your LAN."
+        );
+        assert!(lan_scan_status_text(2, 1).contains("Found 2 PCs (1 ready to pair)"));
+        assert!(lan_scan_status_text(1, 0).contains("Found 1 PC "));
+
+        assert_eq!(
+            format_device_detail("192.168.1.22", "2026-12-31T19:45:49Z", "2026-12-30T10:00:00Z"),
+            "192.168.1.22 \u{00b7} Last seen 2026-12-31 19:45 UTC"
+        );
+        assert_eq!(
+            format_device_detail("192.168.1.22", "", "2026-12-30T10:00:00Z"),
+            "192.168.1.22 \u{00b7} Paired 2026-12-30 10:00 UTC"
+        );
+        let row = paired_device_row(&api::PairedDevice {
+            id: "dev-1".into(),
+            label: "  ".into(),
+            created_at: "2026-12-30T10:00:00Z".into(),
+            last_used_at: String::new(),
+            ip: "10.0.0.15".into(),
+        });
+        assert_eq!(row.label.as_str(), "Paired Device");
+        assert_eq!(row.detail.as_str(), "10.0.0.15 \u{00b7} Paired 2026-12-30 10:00 UTC");
     }
 }

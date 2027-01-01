@@ -860,9 +860,79 @@ def main():
             if isinstance(cli_paired, dict) and cli_paired.get("token"):
                 secrets_seen.append(cli_paired["token"])
 
+        # ---- 11b. Host-side GET /pair/devices and POST /pair/revoke ----
+        act_before_dev = activity[0]
+        st, d_relay, _ = http_req(port, "GET", "/pair/devices", headers={"X-Pulse-Token": master_token, "X-CoreGauge-Via-Relay": "1"})
+        check("GET /pair/devices via relay -> 403 LAN-only", st == 403 and d_relay == {"ok": False, "error": "pairing is LAN-only"}, (st, d_relay))
+
+        st, d_nl, _ = http_req(port_nl, "GET", "/pair/devices", headers={"X-Pulse-Token": master_token})
+        check("GET /pair/devices non-loopback -> 403 loopback only", st == 403 and d_nl == {"ok": False, "error": "loopback only"}, (st, d_nl))
+
+        st, d_unauth, _ = http_req(port, "GET", "/pair/devices")
+        check("GET /pair/devices without token -> 401 unauthorized", st == 401 and d_unauth == {"ok": False, "error": "unauthorized"}, (st, d_unauth))
+
+        st, d_list, _ = http_req(port, "GET", "/pair/devices", headers={"X-Pulse-Token": master_token})
+        devs = d_list.get("devices") if isinstance(d_list, dict) else None
+        check(
+            "GET /pair/devices returns ok:true + public device list without tokenSha256",
+            st == 200
+            and d_list.get("ok") is True
+            and isinstance(devs, list)
+            and len(devs) >= 1
+            and all(
+                set(item.keys()) == {"id", "label", "createdAt", "lastUsedAt", "ip"}
+                and "tokenSha256" not in item
+                for item in devs
+            ),
+            (st, d_list),
+        )
+        check("GET /pair/devices does not call note_activity()", activity[0] == act_before_dev, (act_before_dev, activity[0]))
+
+        # Pair a fresh device specifically to verify live revoke via POST /pair/revoke
+        st, sr_rev, _ = http_req(port, "POST", "/pair/start", body={}, headers={"X-Pulse-Token": master_token})
+        secrets_seen.append(sr_rev["code"])
+        st, pr_rev, _ = http_req(port, "POST", "/pair", body={"code": sr_rev["code"], "label": "ToRevoke"})
+        rev_tok = pr_rev["token"]
+        rev_id = pr_rev["clientId"]
+        secrets_seen.append(rev_tok)
+
+        st, _, _ = http_req(port, "GET", "/snapshot", headers={"X-Pulse-Token": rev_tok})
+        check("newly paired token works on /snapshot before HTTP revoke", st == 200, st)
+
+        st, rv_relay, _ = http_req(port, "POST", "/pair/revoke", body={"id": rev_id}, headers={"X-Pulse-Token": master_token, "X-CoreGauge-Via-Relay": "1"})
+        check("POST /pair/revoke via relay -> 403 LAN-only", st == 403 and rv_relay == {"ok": False, "error": "pairing is LAN-only"}, (st, rv_relay))
+
+        st, rv_nl, _ = http_req(port_nl, "POST", "/pair/revoke", body={"id": rev_id}, headers={"X-Pulse-Token": master_token})
+        check("POST /pair/revoke non-loopback -> 403 loopback only", st == 403 and rv_nl == {"ok": False, "error": "loopback only"}, (st, rv_nl))
+
+        st, rv_unauth, _ = http_req(port, "POST", "/pair/revoke", body={"id": rev_id})
+        check("POST /pair/revoke without token -> 401 unauthorized", st == 401 and rv_unauth == {"ok": False, "error": "unauthorized"}, (st, rv_unauth))
+
+        st, rv_bad, _ = http_req(port, "POST", "/pair/revoke", body={"id": "   "}, headers={"X-Pulse-Token": master_token})
+        check("POST /pair/revoke empty id -> 400 invalid device id", st == 400 and rv_bad == {"ok": False, "error": "invalid device id"}, (st, rv_bad))
+
+        st, rv_miss, _ = http_req(port, "POST", "/pair/revoke", body={"id": "nonexistent-id"}, headers={"X-Pulse-Token": master_token})
+        check("POST /pair/revoke unknown id -> 404 device not found", st == 404 and rv_miss == {"ok": False, "error": "device not found"}, (st, rv_miss))
+
+        st, rv_ok, _ = http_req(port, "POST", "/pair/revoke", body={"id": rev_id}, headers={"X-Pulse-Token": master_token})
+        check("POST /pair/revoke valid id -> 200 ok:true", st == 200 and rv_ok == {"ok": True, "id": rev_id}, (st, rv_ok))
+
+        st, _, _ = http_req(port, "GET", "/snapshot", headers={"X-Pulse-Token": rev_tok})
+        check("revoked token is immediately rejected with 401 on /snapshot", st == 401, st)
+
+        st, d_after, _ = http_req(port, "GET", "/pair/devices", headers={"X-Pulse-Token": master_token})
+        check(
+            "revoked device is absent from GET /pair/devices",
+            st == 200 and all(item["id"] != rev_id for item in d_after.get("devices", [])),
+            (st, d_after),
+        )
+
+        st, rv_again, _ = http_req(port, "POST", "/pair/revoke", body={"id": rev_id}, headers={"X-Pulse-Token": master_token})
+        check("second POST /pair/revoke for same id -> 404", st == 404 and rv_again == {"ok": False, "error": "device not found"}, (st, rv_again))
+
         # ---- 12. Audit log never leaks any PIN or plaintext token ----
         log_text = open(A.LOG_PATH, "r", encoding="utf-8").read() if os.path.exists(A.LOG_PATH) else ""
-        check("audit log records PAIR ok and lockout", "AUDIT PAIR ok" in log_text and "AUDIT PAIR lockout" in log_text, log_text[-400:])
+        check("audit log records PAIR ok, lockout, and revoke", "AUDIT PAIR ok" in log_text and "AUDIT PAIR lockout" in log_text and "AUDIT PAIR revoke" in log_text, log_text[-400:])
         leaked = [s for s in secrets_seen if s and s in log_text]
         check("audit log never contains any minted PIN or plaintext token", not leaked, leaked)
 
